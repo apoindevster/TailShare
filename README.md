@@ -39,6 +39,14 @@ Deploy only `dist/` to any HTTPS static host. A local development/preview HTTP s
 
 Every browser-hosted session uses fresh Tailcat keys and an additional random 256-bit application capability. Links contain `#share=tc…&key=…`. A browser-hosted share requires its complete share key; a bare Tailcat address connects only to a CLI file service. The recipient removes link credentials from the address bar immediately. Refreshing ends that recipient's session; paste the link or key again to reconnect.
 
+### Browser-share upload progress
+
+The sender's **Uploads** list shows each requested file with its path, recipient connection number, transferred/total bytes, percentage, and **Sending**, **Sent**, or **Interrupted** state. Repeat requests and different recipients get separate rows. Recipient numbers identify authenticated connections, not people. Active uploads stay first, followed by up to 20 transfers that most recently finished or were interrupted. This history stays only in page memory.
+
+Progress and the live **Data sent** total count file payload bytes after transport writes succeed. The total includes partial transfers, repeat requests, and transfers to multiple recipients, so it can exceed the selected files' combined size. **Sent** means the file was handed to the connection; it does not acknowledge the recipient's verification or save. If the recipient chooses ZIP, the sender still sees each source file because the recipient assembles the archive.
+
+Stop sharing or timed expiry marks active uploads **Interrupted**. A recipient disconnect may not appear until a write fails or times out. Creating a fresh share, changing the selected files, or reloading the page resets the history and byte total. Browser-to-CLI transfers keep their existing upload progress and acknowledgement behavior.
+
 ## Add to your phone's home screen
 
 Open the [TailShare home page](https://apoindevster.github.io/TailShare/) and use your browser's **Add to Home Screen** action. On iPhone or iPad, find it in Safari's Share menu; if **Open as Web App** is offered, leave it off to open in your browser. On Android Chrome, use the browser menu's **Add to Home screen** action. The shortcut uses TailShare's neon transfer-arrow icon; the final shape follows your device's launcher.

@@ -177,6 +177,12 @@ test("real Tailcat WASM: link confirmation, key-only browsing, downloads, revoca
       new Uint8Array(256 * 1024).fill(42),
     );
     expect(linkedArchive["sample-share/empty.txt"].length).toBe(0);
+    // ZIP is assembled at the recipient, so the sender sees each source file.
+    const uploads = page.getByRole("region", { name: "Uploads", exact: true });
+    await expect(uploads.getByRole("listitem")).toHaveCount(3);
+    await expect(
+      uploads.getByRole("listitem").filter({ hasText: "Sent" }),
+    ).toHaveCount(3);
     await expect(prompt).toBeHidden();
     await expect(
       recipient.getByText("Files verified.", { exact: false }),

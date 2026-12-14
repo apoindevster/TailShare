@@ -24,14 +24,25 @@ function equalToken(a: unknown, b: string) {
 export type HostEvent =
   | { type: "peers"; count: number }
   | { type: "sent"; name: string; bytes: number }
+  | { type: "upload"; transfer: HostTransfer }
   | { type: "uses"; count: number; limit: number | null }
   | { type: "expired"; reason: "time" | "uses" };
+export type HostTransfer = {
+  id: number;
+  recipient: number;
+  entry: Entry;
+  bytes: number;
+  total: number;
+  state: "sending" | "sent" | "interrupted";
+};
 export class ShareHost {
   readonly token = shareToken();
   readonly expiresAt: number | null;
   readonly maxUses: number | null;
   private listener?: Listener;
   private connections = new Set<Connection>();
+  private transfers = new Map<Connection, HostTransfer>();
+  private transferID = 0;
   private peers = 0;
   private uses = 0;
   private stopped = false;
@@ -84,11 +95,19 @@ export class ShareHost {
     return { address: listener.addr, token: this.token };
   }
   stop() {
+    if (this.stopped) return;
     this.stopped = true;
     clearTimeout(this.timer);
+    for (const [conn, transfer] of this.transfers)
+      this.report(conn, { ...transfer, state: "interrupted" });
     this.listener?.close();
     for (const conn of this.connections) conn.close();
     this.connections.clear();
+  }
+  private report(conn: Connection, transfer: HostTransfer) {
+    if (transfer.state === "sending") this.transfers.set(conn, transfer);
+    else this.transfers.delete(conn);
+    this.event({ type: "upload", transfer });
   }
   private get ended() {
     return this.stopped || hasExpired(this.expiresAt);
@@ -130,6 +149,8 @@ export class ShareHost {
       clearTimeout(authTimer);
       this.peers++;
       this.uses++;
+      // Local ordinal only: no peer address, key, or claimed identity is exposed.
+      const recipient = this.uses;
       this.event({ type: "peers", count: this.peers });
       this.event({ type: "uses", count: this.uses, limit: this.maxUses });
       await wire.sendJSON({
@@ -153,6 +174,17 @@ export class ShareHost {
         );
         if (!file || !entry)
           throw new Error("This file is not part of the share.");
+        if (file.size !== entry.size)
+          throw new Error("The selected file changed. Choose it again.");
+        let transfer: HostTransfer = {
+          id: ++this.transferID,
+          recipient,
+          entry,
+          bytes: 0,
+          total: entry.size,
+          state: "sending",
+        };
+        this.report(conn, transfer);
         await wire.sendJSON({ type: "start", id: entry.id, size: entry.size });
         const hash = sha256.create();
         for (let offset = 0; offset < file.size; offset += CHUNK) {
@@ -161,10 +193,15 @@ export class ShareHost {
             await file.slice(offset, offset + CHUNK).arrayBuffer(),
           );
           if (this.ended) throw new Error("This share has ended.");
-          if (!bytes.length)
+          if (bytes.length !== Math.min(CHUNK, file.size - offset))
             throw new Error("The selected file is no longer readable.");
           hash.update(bytes);
           await wire.send(2, bytes);
+          if (this.ended) throw new Error("This share has ended.");
+          // Await transport backpressure before counting bytes; this is not an
+          // acknowledgement of recipient verification or a completed disk save.
+          transfer = { ...transfer, bytes: transfer.bytes + bytes.length };
+          this.report(conn, transfer);
         }
         if (this.ended) throw new Error("This share has ended.");
         await wire.sendJSON({
@@ -172,12 +209,16 @@ export class ShareHost {
           id: entry.id,
           sha256: bytesToHex(hash.digest()),
         });
+        if (this.ended) throw new Error("This share has ended.");
+        this.report(conn, { ...transfer, state: "sent" });
         this.event({ type: "sent", name: entry.path, bytes: entry.size });
       }
     } catch {
       // No metadata or internal errors are disclosed before authentication.
     } finally {
       clearTimeout(authTimer);
+      const transfer = this.transfers.get(conn);
+      if (transfer) this.report(conn, { ...transfer, state: "interrupted" });
       wire.close();
       this.connections.delete(conn);
       if (authenticated) {

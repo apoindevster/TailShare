@@ -1167,6 +1167,67 @@ footer a {
   background: #162b32;
   border-top: 1px solid var(--line);
 }
+.upload-activity {
+  border-top: 1px solid var(--line);
+  padding: 20px 22px;
+}
+.upload-heading,
+.upload-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+.upload-heading {
+  align-items: baseline;
+  margin-bottom: 12px;
+}
+.upload-heading h2 {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 500;
+}
+.upload-heading > span,
+.upload-meta,
+.upload-help {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.upload-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 320px;
+  overflow-y: auto;
+}
+.upload-row {
+  padding: 14px 0;
+}
+.upload-row + .upload-row {
+  border-top: 1px solid var(--line);
+}
+.upload-name {
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.upload-meta {
+  margin-bottom: 10px;
+}
+.upload-meta strong {
+  color: var(--cyan);
+  font-weight: 500;
+}
+.is-interrupted .upload-meta strong {
+  color: var(--orange);
+}
+.upload-help {
+  margin: 12px 0 0;
+  max-width: 70ch;
+  line-height: 1.6;
+}
 .transfer-progress > div {
   display: flex;
   justify-content: space-between;
@@ -1255,7 +1316,8 @@ progress::-moz-progress-bar {
   overflow: auto;
   border-block: 1px solid var(--line);
 }
-.download-prompt-files:focus-visible {
+.download-prompt-files:focus-visible,
+.upload-list:focus-visible {
   outline: 2px solid var(--orange);
   outline-offset: 4px;
 }
@@ -1650,6 +1712,9 @@ progress::-moz-progress-bar {
   }
   .transfer-progress {
     padding: 15px;
+  }
+  .upload-activity {
+    padding: 17px 15px;
   }
   .transfer-progress > div {
     font-size: 10px;

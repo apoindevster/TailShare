@@ -70,6 +70,11 @@ import {
 } from "./lib/download";
 import { droppedFiles, pickDirectory } from "./lib/picker";
 import { DownloadPrompt } from "./DownloadPrompt";
+import { UploadActivity } from "./UploadActivity";
+import {
+  emptyUploadActivity,
+  uploadActivityReporter,
+} from "./lib/upload-activity";
 
 // Remove credentials from the current history entry, including same-page navigation.
 function consumeInviteHash() {
@@ -108,7 +113,9 @@ export function App() {
   const [uses, setUses] = useState(0);
   const [activeUntil, setActiveUntil] = useState<number | null>(0);
   const [peers, setPeers] = useState(0);
-  const [sent, setSent] = useState(0);
+  const [uploads, setUploads] = useState(emptyUploadActivity);
+  const uploadUpdates = useMemo(() => uploadActivityReporter(setUploads), []);
+  useEffect(() => () => uploadUpdates.dispose(), [uploadUpdates]);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -176,6 +183,7 @@ export function App() {
     const wasSender = !!host.current;
     const wasUpload = !!uploader.current;
     generation.current++;
+    uploadUpdates.interrupt();
     host.current?.stop();
     host.current = undefined;
     void client.current?.disconnect();
@@ -286,6 +294,7 @@ export function App() {
     window.addEventListener("hashchange", openLink);
     return () => {
       window.removeEventListener("hashchange", openLink);
+      generation.current++;
       host.current?.stop();
       client.current?.close();
       uploader.current?.close();
@@ -311,7 +320,7 @@ export function App() {
       // Warm only static transport assets; no relay or peer connection is opened.
       void loadTransport().catch(() => {});
       setPath("");
-      setSent(0);
+      uploadUpdates.reset();
     } catch (err) {
       if (!(err instanceof DOMException && err.name === "AbortError"))
         setError(errorMessage(err));
@@ -323,6 +332,7 @@ export function App() {
     clearFeedback();
     setBusy("Opening encrypted connection");
     const current = ++generation.current;
+    uploadUpdates.reset();
     let next: ShareHost | undefined;
     try {
       const policy = {
@@ -333,7 +343,7 @@ export function App() {
       next = new ShareHost(share, policy, (event) => {
         if (generation.current !== current) return;
         if (event.type === "peers") setPeers(event.count);
-        if (event.type === "sent") setSent((n) => n + event.bytes);
+        if (event.type === "upload") uploadUpdates.report(event.transfer);
         if (event.type === "uses") {
           setUses(event.count);
           if (event.limit !== null && event.count >= event.limit)
@@ -355,7 +365,6 @@ export function App() {
       });
       host.current = next;
       setUses(0);
-      setSent(0);
       setConnectionCap(policy.maxUses);
       const result = await next.start();
       if (generation.current !== current) {
@@ -422,6 +431,7 @@ export function App() {
     }
   }
   function remove(entry: Entry) {
+    uploadUpdates.reset();
     setShare((previous) => ({
       entries: previous.entries.filter(
         (e) => e.id !== entry.id && !e.path.startsWith(entry.path + "/"),
@@ -1012,6 +1022,7 @@ export function App() {
                           disabled={locked}
                           onClick={() => {
                             setShare(emptyShare());
+                            uploadUpdates.reset();
                             setPath("");
                           }}
                         >
@@ -1171,6 +1182,11 @@ export function App() {
                 </div>
               </>
             )}
+            {mode === "send" &&
+              !sendingToCLI &&
+              (invite || uploads.transfers.length > 0) && (
+                <UploadActivity activity={uploads} />
+              )}
             {progress && (
               <div className="transfer-progress">
                 <div>
@@ -1319,7 +1335,7 @@ export function App() {
                   </div>
                   <div>
                     <span>Data sent</span>
-                    <strong>{formatBytes(sent)}</strong>
+                    <strong>{formatBytes(uploads.bytesSent)}</strong>
                   </div>
                 </div>
               </>
