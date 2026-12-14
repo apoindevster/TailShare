@@ -26,6 +26,16 @@ declare global {
 }
 export const canStreamToDisk = () =>
   typeof window.showSaveFilePicker === "function";
+export class DownloadCancelled extends Error {}
+export async function pickDestination<T>(pick: () => Promise<T>): Promise<T> {
+  try {
+    return await pick();
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError")
+      throw new DownloadCancelled("Save cancelled.");
+    throw error;
+  }
+}
 export function memorySink(
   name: string,
   maximum: number,
@@ -63,7 +73,9 @@ function saveBlob(blob: Blob, name: string) {
 }
 export async function chooseSink(name: string, size: number): Promise<Sink> {
   if (canStreamToDisk()) {
-    const handle = await window.showSaveFilePicker!({ suggestedName: name });
+    const handle = await pickDestination(() =>
+      window.showSaveFilePicker!({ suggestedName: name }),
+    );
     return handle.createWritable();
   }
   if (size > MEMORY_LIMIT)
@@ -193,7 +205,9 @@ export async function downloadSeparate(
 ) {
   if (entries.length === 1) return downloadFile(client, entries[0], progress);
   if (window.showDirectoryPicker && canStreamToDisk()) {
-    const parent = await window.showDirectoryPicker({ mode: "readwrite" });
+    const parent = await pickDestination(() =>
+      window.showDirectoryPicker!({ mode: "readwrite" }),
+    );
     const root = await parent.getDirectoryHandle(
       "TailShare-" + crypto.randomUUID(),
       { create: true },

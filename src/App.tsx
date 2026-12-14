@@ -63,6 +63,7 @@ import { downloadCLI } from "./lib/cli-download";
 import { CLISender, type UploadMode } from "./lib/cli-send";
 import {
   canStreamToDisk,
+  DownloadCancelled,
   chooseSink,
   downloadSeparate,
   downloadZip,
@@ -153,6 +154,15 @@ export function App() {
     selected.has(e.id),
   );
   const active = !!invite || connected;
+  const connectionPaused =
+    !!progress?.recovery && progress.recovery.phase !== "checking";
+  useEffect(() => {
+    const retry = () => {
+      if (client.current instanceof ShareClient) client.current.retryNow();
+    };
+    window.addEventListener("online", retry);
+    return () => window.removeEventListener("online", retry);
+  }, []);
   useEffect(() => {
     if (engine.phase === "error" && (active || progress)) {
       stop();
@@ -564,13 +574,11 @@ export function App() {
     } catch (err) {
       if (
         current === generation.current &&
-        !(err instanceof DOMException && err.name === "AbortError")
+        !(err instanceof DownloadCancelled)
       ) {
         setError(
           errorMessage(err) +
-            (cliSource && kind === "separate"
-              ? " Earlier files may already be saved."
-              : ""),
+            (kind === "separate" ? " Earlier files may already be saved." : ""),
         );
         if (client.current?.closed) {
           setConnected(false);
@@ -1203,6 +1211,30 @@ export function App() {
                     sendingToCLI ? "Upload progress" : "Download progress"
                   }
                 />
+                {progress.recovery && (
+                  <>
+                    <p className="upload-help" role="status">
+                      {progress.recovery.phase === "checking"
+                        ? "Checking the received portion before resuming…"
+                        : progress.recovery.phase === "waiting"
+                          ? "Waiting for the sender. Retrying automatically…"
+                          : `Connection interrupted. Reconnecting (attempt ${progress.recovery.attempt})…`}{" "}
+                      Keep both pages open. Received bytes are retained until
+                      you cancel or the share expires.
+                    </p>
+                    {progress.recovery.phase !== "checking" && (
+                      <button
+                        className="text-button"
+                        onClick={() => {
+                          if (client.current instanceof ShareClient)
+                            client.current.retryNow();
+                        }}
+                      >
+                        Retry now
+                      </button>
+                    )}
+                  </>
+                )}
               </div>
             )}
             <div className="feedback" aria-live="polite">
@@ -1227,7 +1259,9 @@ export function App() {
               {busy && (
                 <div className="working">
                   <LoaderCircle className="spin" size={16} />
-                  <span>{busy}…</span>
+                  <span>
+                    {connectionPaused ? "Waiting to reconnect" : busy}…
+                  </span>
                   {(host.current || client.current || uploader.current) && (
                     <button onClick={stop}>Cancel</button>
                   )}
@@ -1282,7 +1316,7 @@ export function App() {
               <>
                 <p className="session-description">
                   {exhausted
-                    ? "All uses consumed. Your link and key no longer accept connections. Keep this tab open for current recipients."
+                    ? "All uses consumed. New recipients cannot connect. Keep this tab open for current recipients and their automatic reconnects."
                     : "Your share is live. Send this link through a trusted conversation."}
                 </p>
                 {!exhausted && (
@@ -1342,12 +1376,17 @@ export function App() {
             ) : connected ? (
               <>
                 <p className="session-description">
-                  {cliSource
-                    ? "You’re browsing a Tailcat CLI share. Downloads are read-only; keep the sender’s CLI running."
-                    : "You’re connected to the sender. Browse their selection and take what you need."}
+                  {connectionPaused
+                    ? "The connection is paused. Keep this page open while we wait for the sender."
+                    : cliSource
+                      ? "You’re browsing a Tailcat CLI share. Downloads are read-only; keep the sender’s CLI running."
+                      : "You’re connected to the sender. Browse their selection and take what you need."}
                 </p>
                 <div className="connection-badge">
-                  <LockKeyhole size={18} /> Encrypted connection
+                  <LockKeyhole size={18} />{" "}
+                  {connectionPaused
+                    ? "Connection paused"
+                    : "Encrypted connection"}
                 </div>
                 {cliSource && (
                   <p className="session-description">

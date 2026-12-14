@@ -40,6 +40,7 @@ export function UploadActivity({ activity }: { activity: Activity }) {
                     <span>
                       Recipient {transfer.recipient} ·{" "}
                       <strong>{labels[transfer.state]}</strong>
+                      {!!transfer.resumedFrom && " · Resumed"}
                     </span>
                     <span>
                       {formatBytes(transfer.bytes)} /{" "}
@@ -58,9 +59,10 @@ export function UploadActivity({ activity }: { activity: Activity }) {
           </ol>
           <p className="upload-help">
             Active uploads and up to {UPLOAD_HISTORY_LIMIT} recent files.
-            Recipient numbers identify connections. Sent means handed to the
-            connection; saving and verification finish on the recipient’s
-            device.
+            Recipient numbers identify visits, including automatic reconnects.
+            Interrupted attempts may be followed by a resumed upload. Sent means
+            handed to the connection; saving and verification finish on the
+            recipient’s device.
           </p>
         </>
       ) : (

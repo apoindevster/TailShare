@@ -152,7 +152,11 @@ export function createShare(
   }
   const manifest = { version: 1, entries, expiresAt: Date.now() + 1000 };
   validateManifest(manifest);
-  if (new TextEncoder().encode(JSON.stringify(manifest)).length > MAX_JSON - 64)
+  // Leave room for the envelope and negotiated reconnect credentials.
+  if (
+    new TextEncoder().encode(JSON.stringify(manifest)).length >
+    MAX_JSON - 256
+  )
     throw new Error(
       "These file names exceed the sharing metadata limit. Select fewer files.",
     );

@@ -5,6 +5,7 @@ import {
   downloadSeparate,
   downloadZip,
   memorySink,
+  pickDestination,
 } from "./download";
 import {
   fileName,
@@ -44,7 +45,9 @@ export async function downloadCLI(
   } else {
     let destination: DirectoryHandle | undefined;
     if (window.showDirectoryPicker && canStreamToDisk()) {
-      const parent = await window.showDirectoryPicker({ mode: "readwrite" });
+      const parent = await pickDestination(() =>
+        window.showDirectoryPicker!({ mode: "readwrite" }),
+      );
       destination = await parent.getDirectoryHandle(
         "TailShare-" + crypto.randomUUID(),
         { create: true },

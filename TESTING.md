@@ -95,3 +95,25 @@ The receiving ZIP measurements include selecting the sixteen checkboxes; CLI upl
 Mobile emulation does not certify physical phones, OS file pickers, screen-lock behavior, background execution, or device memory limits. The tests use small synthetic files rather than multi-gigabyte transfers. They do not constitute an independent security audit or guarantee relay availability. Both endpoints ran on one development machine through real relays; separate physical networks were not tested. The transfer protocol and static build are ready for device-level acceptance testing.
 
 The UI screenshots are in `.impeccable/review/`; Playwright reports and traces are ignored build artifacts. Test traces can contain ephemeral synthetic-test invitations and should not be generated using personal files.
+
+## Browser reconnect and resume (2026-12-14)
+
+The local resilience change passed 154 TypeScript tests. Fault injection covers torn data/end frames, empty files, a stalled sender stream, reconnects between separate files, and a six-hour outage under a simulated clock while preserving streaming ZIP output. Output bytes and archive entries are compared with the originals. Tests also cover cancellation during backoff and a late dial, expiry during an outage, unchanged use counts, changed source prefixes/manifests, unreadable sources, checksum failures, save errors, revoked or invalid reconnect tickets, and the 64-visit retention bound. These checks use synthetic files and do not wait six real hours.
+
+The full offline production-browser run passed 56 checks across Chromium, Firefox, WebKit, Android Chrome emulation, and iPhone Safari emulation, with 39 intentional skips for opt-in network/benchmark work and duplicate screenshots. The new receiver checks retain a 64 KiB prefix, show the waiting and checking states, resume a separate-file batch without duplicate downloads, and cancel without saving a partial file. They initialize the real WASM worker, then substitute a framed I/O peer without public-relay requests. Desktop/mobile screenshots were inspected in `.impeccable/review/recovery-waiting-*.png`; a final targeted run verifies the refined paused-connection copy.
+
+The new opt-in relay test uses a real Tailcat/WASM sender and receiver, deliberately severs the receiver's stream midway through a synthetic 1 MiB file, then verifies that file and the next file byte-for-byte after reconnecting. It passed with a desktop Chrome sender and both desktop Chrome and Android Chrome-emulated receivers. A one-use share stays at one use and the sender shows the resumed attempt under the original recipient number. The first run completed both transfers but failed an ambiguous final UI locator; that locator was narrowed to upload rows and the rerun passed.
+
+Run the recovery checks with:
+
+```sh
+npm test
+npm run build:web
+npm run check:dist
+npm run test:e2e -- tests/e2e/resume.spec.ts
+TAILSHARE_NETWORK=1 npm run test:e2e -- tests/e2e/resume.spec.ts --project=chromium --project=mobile-chrome --grep 'real Tailcat'
+```
+
+The three existing Chromium public-relay checks also passed: invitation confirmation/key browsing and revocation, separate/single-file downloads, and use-limit enforcement with graceful disconnect. Together with the two new reconnect checks, five real-relay checks passed.
+
+The production build, distribution allowlist, and redacted source/bundle secret scans passed. No dependencies or Go/WASM bridge changes were added. This verifies a stream interruption over real relays plus deterministic long-outage simulation, not a physical Android phone changing Wi-Fi/mobile networks, six hours of real network loss, tab discard, or a disk writer surviving device sleep. Those remain device-level acceptance checks. Automatic resume applies to browser-to-browser transfers only; CLI retry behavior is unchanged.

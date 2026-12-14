@@ -8,18 +8,60 @@ export const CHUNK = 64 * 1024;
 export const MAX_JSON = 4 * 1024 * 1024;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
+// Only I/O failures are retryable. Invalid frames, failed verification, and
+// destination write errors must never be mistaken for a broken connection.
+export class ConnectionError extends Error {
+  constructor(
+    message = "The connection was interrupted.",
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+    this.name = "ConnectionError";
+  }
+}
+export function controlMessage(frame: {
+  type: number;
+  data: Uint8Array;
+}): Record<string, unknown> {
+  if (frame.type !== 1) throw new Error("Expected control message.");
+  const value = JSON.parse(decoder.decode(frame.data));
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error("Invalid control message.");
+  if (value.type === "error")
+    throw new (value.code === "busy" ? ConnectionError : Error)(
+      typeof value.message === "string"
+        ? value.message.slice(0, 200)
+        : "Peer rejected the request.",
+    );
+  return value;
+}
 export class Wire {
   private pending: Uint8Array = new Uint8Array();
   private offset = 0;
+  private cancellation = new AbortController();
   constructor(readonly conn: Connection) {}
+  private io<T>(action: () => Promise<T>): Promise<T> {
+    const signal = this.cancellation.signal;
+    if (signal.aborted) return Promise.reject(new ConnectionError());
+    return new Promise<T>((resolve, reject) => {
+      const cancelled = () => reject(new ConnectionError());
+      signal.addEventListener("abort", cancelled, { once: true });
+      Promise.resolve()
+        .then(action)
+        .then(resolve, (cause: unknown) => {
+          reject(new ConnectionError(undefined, { cause }));
+        })
+        .finally(() => signal.removeEventListener("abort", cancelled));
+    });
+  }
   private async exact(size: number): Promise<Uint8Array> {
     const result = new Uint8Array(size);
     let written = 0;
     while (written < size) {
       if (this.offset === this.pending.length) {
-        const chunk = await this.conn.read();
+        const chunk = await this.io(() => this.conn.read());
         if (!chunk?.length)
-          throw new Error(
+          throw new ConnectionError(
             "Connection closed. Ask the sender to keep their tab open and reconnect.",
           );
         if (chunk.length > CHUNK) throw new Error("Oversized transport chunk.");
@@ -51,18 +93,7 @@ export class Wire {
     return { type, data: await this.exact(size) };
   }
   async json(limit = MAX_JSON): Promise<Record<string, unknown>> {
-    const frame = await this.read(limit);
-    if (frame.type !== 1) throw new Error("Expected control message.");
-    const value = JSON.parse(decoder.decode(frame.data));
-    if (!value || typeof value !== "object" || Array.isArray(value))
-      throw new Error("Invalid control message.");
-    if (value.type === "error")
-      throw new Error(
-        typeof value.message === "string"
-          ? value.message.slice(0, 200)
-          : "Peer rejected the request.",
-      );
-    return value;
+    return controlMessage(await this.read(limit));
   }
   async send(type: number, data: Uint8Array) {
     if (!data.length || data.length > (type === 1 ? MAX_JSON : CHUNK))
@@ -77,17 +108,18 @@ export class Wire {
       const frame = new Uint8Array(header.length + data.length);
       frame.set(header);
       frame.set(data, header.length);
-      await this.conn.write(frame);
+      await this.io(() => this.conn.write(frame));
       return;
     }
-    await this.conn.write(header);
+    await this.io(() => this.conn.write(header));
     for (let i = 0; i < data.length; i += CHUNK)
-      await this.conn.write(data.subarray(i, i + CHUNK));
+      await this.io(() => this.conn.write(data.subarray(i, i + CHUNK)));
   }
   sendJSON(value: unknown) {
     return this.send(1, encoder.encode(JSON.stringify(value)));
   }
   close() {
+    this.cancellation.abort();
     this.conn.close();
   }
 }

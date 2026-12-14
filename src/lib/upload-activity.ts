@@ -46,7 +46,10 @@ export function uploadActivityReporter(
   return {
     report(transfer: HostTransfer) {
       const previous = transfers.get(transfer.id);
-      bytesSent += Math.max(0, transfer.bytes - (previous?.bytes ?? 0));
+      bytesSent += Math.max(
+        0,
+        transfer.bytes - (previous?.bytes ?? transfer.resumedFrom ?? 0),
+      );
       if (transfer.state !== "sending") transfers.delete(transfer.id);
       transfers.set(transfer.id, transfer);
       prune();

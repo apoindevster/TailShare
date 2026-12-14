@@ -243,7 +243,14 @@ test("real Tailcat WASM: link confirmation, key-only browsing, downloads, revoca
       page.getByLabel("Private share link", { exact: true }),
     ).toBeHidden();
     await recipient.getByLabel("Download readme.txt", { exact: true }).click();
-    await expect(recipient.getByRole("alert")).toBeVisible({ timeout: 30_000 });
+    // A stopped sender may look offline. Keep the unfinished download pending
+    // for recovery until the recipient cancels, rather than discarding it.
+    await expect(
+      recipient.getByRole("button", { name: "Retry now", exact: true }),
+    ).toBeVisible({ timeout: 30_000 });
+    await recipient
+      .getByRole("button", { name: "Cancel", exact: true })
+      .click();
     expect(errors).toEqual([]);
   } finally {
     await context.close();

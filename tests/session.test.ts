@@ -117,7 +117,11 @@ describe("streaming protocol", () => {
     host.stop();
     const out = capture();
     await expect(
-      client.receive(manifest.entries[0], out.sink),
+      client.receive(manifest.entries[0], out.sink, (p) => {
+        // An offline sender cannot be distinguished from a stopped listener;
+        // recovery waits for the user to cancel or the share to expire.
+        if (p.recovery) client.close();
+      }),
     ).rejects.toThrow();
     expect(out.aborted).toBe(true);
     await expect(new ShareClient(transport).connect(invite)).rejects.toThrow();

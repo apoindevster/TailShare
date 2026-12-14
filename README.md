@@ -41,9 +41,9 @@ Every browser-hosted session uses fresh Tailcat keys and an additional random 25
 
 ### Browser-share upload progress
 
-The sender's **Uploads** list shows each requested file with its path, recipient connection number, transferred/total bytes, percentage, and **Sending**, **Sent**, or **Interrupted** state. Repeat requests and different recipients get separate rows. Recipient numbers identify authenticated connections, not people. Active uploads stay first, followed by up to 20 transfers that most recently finished or were interrupted. This history stays only in page memory.
+The sender's **Uploads** list shows each requested file with its path, recipient connection number, transferred/total bytes, percentage, and **Sending**, **Sent**, or **Interrupted** state. Repeat requests and different recipients get separate rows. Recipient numbers identify authenticated visits, including automatic reconnects, not people. A resumed attempt appears as a new row marked **Resumed**, with the same recipient number; the earlier interrupted attempt remains in recent history. Active uploads stay first, followed by up to 20 transfers that most recently finished or were interrupted. This history stays only in page memory.
 
-Progress and the live **Data sent** total count file payload bytes after transport writes succeed. The total includes partial transfers, repeat requests, and transfers to multiple recipients, so it can exceed the selected files' combined size. **Sent** means the file was handed to the connection; it does not acknowledge the recipient's verification or save. If the recipient chooses ZIP, the sender still sees each source file because the recipient assembles the archive.
+Progress and the live **Data sent** total count file payload bytes after transport writes succeed. The total includes partial transfers, repeat requests, and transfers to multiple recipients, so it can exceed the selected files' combined size. The already-received prefix of a resumed attempt is excluded from the total. **Sent** means the file was handed to the connection; it does not acknowledge the recipient's verification or save. If the recipient chooses ZIP, the sender still sees each source file because the recipient assembles the archive.
 
 Stop sharing or timed expiry marks active uploads **Interrupted**. A recipient disconnect may not appear until a write fails or times out. Creating a fresh share, changing the selected files, or reloading the page resets the history and byte total. Browser-to-CLI transfers keep their existing upload progress and acknowledgement behavior.
 
@@ -117,9 +117,9 @@ Treat the receiver key as permission to deposit files: anyone holding it may use
 
 The link and key grant access to the same session and expire together. Time limits close new and existing connections at the deadline and interrupt in-progress transfers. Files already received or saved cannot be revoked. Never removes the time limit, but Stop sharing, closing or refreshing the sender's tab, or loss of that browser session still ends the share.
 
-A use means one **successfully authenticated recipient connection**. Opening a link consumes a use even if the recipient dismisses the download confirmation. The recipient may browse and download multiple files or ZIPs during that visit without consuming more uses. Reconnecting or opening another recipient tab consumes another use. Bad authentication does not consume a use. This counts connections, not distinct people; there is no identity tracking.
+A use means one **successfully authenticated recipient connection**. Opening a link consumes a use even if the recipient dismisses the download confirmation. The recipient may browse and download multiple files or ZIPs during that visit without consuming more uses. Automatic recovery in the same recipient session reuses its original visit without consuming another use. Pasting the invitation again, refreshing, or opening another recipient tab starts a new visit and consumes another use. Bad authentication does not consume a use. This counts connections, not distinct people; there is no identity tracking.
 
-After the final use, new connections are refused and copy controls disappear. Already admitted recipients can finish while the sender keeps the tab open. The share closes when the last recipient disconnects; Stop sharing revokes it immediately. Resource and idle timeouts still apply. The sender shows the connection count and whether the invitation is exhausted.
+After the final use, new connections are refused and copy controls disappear. Already admitted recipients can finish while the sender keeps the tab open. The share closes after all admitted recipients explicitly disconnect. An interrupted recipient retains its reconnect ticket until the share ends, so a long outage does not revoke its last use; Stop sharing revokes access immediately. Resource and idle timeouts still apply. The sender shows the connection count and whether the invitation is exhausted.
 
 ## Browser behavior and limits
 
@@ -135,7 +135,15 @@ Limits are applied before downloading where possible and while receiving. Availa
 
 Native save pickers are progressive enhancement. The fallback produces a download after verification; the browser controls where and whether it is saved. Files are never previewed, executed, or extracted by TailShare. A SHA-256 match verifies transmission, not that a sender's file is trustworthy.
 
-Interrupted downloads restart from the beginning. Phone screen lock, background throttling, or tab suspension can interrupt transfers. This version does not implement resumable transfers, service workers, persistent shares, or peer identity verification.
+### Connection recovery
+
+Browser-to-browser downloads automatically reconnect and resume the current file from the last complete chunk accepted by its destination. Separate-file batches continue with the remaining files; completed files are not downloaded again. ZIP downloads retain the in-progress archive while recovering. The sender rechecks the already-received portion before continuing, and the receiver verifies the full file's SHA-256 before finishing. Keep the selected source files unchanged.
+
+Brief outages retry after 1, 2, and 5 seconds; longer outages back off to 15, 30, then 60 seconds between attempts. Each reconnect attempt has a deadline. Retries continue until recovery, **Cancel**, a terminal error (such as a changed file or failed save), or the original share expiry. **Retry now** skips the current wait; a browser `online` event also triggers an earlier retry. A stopped sender can look like an offline sender, so cancel if the sender will not return. For long interruptions, choose an appropriate expiry or **Never** before creating the share.
+
+Both pages must remain open with their sessions intact. Partial bytes and reconnect credentials stay in page memory or the existing uncommitted disk writer; nothing is added to browser storage. Refresh, tab closure/discard, browser restart, a crashed transfer worker, or a lost disk writer requires a fresh transfer. Phone screen lock and background suspension may delay progress and retry timers; return to the page to continue. **Keep screen awake** can help where supported, but does not guarantee background execution. Mobile memory limits still apply, and the browser controls whether separate downloads are ultimately saved.
+
+Both peers must run a version supporting recovery. Older browser peers can still transfer normally, but interrupted transfers cannot resume. There are at most four active recipients and 64 retained recipient sessions per share; at the retained-session limit the sender must create a new share for additional visitors. Explicitly disconnecting an idle receiver releases its session. CLI transfers keep their existing behavior and do not automatically retry or resume. No service worker, persistent share, or peer identity verification is introduced.
 
 ## Transfer performance and screen sleep
 

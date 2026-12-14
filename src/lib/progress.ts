@@ -21,6 +21,7 @@ export function progressReporter(
   };
   return {
     report(value: Progress | undefined) {
+      const previousPhase = latest?.recovery?.phase;
       latest = value;
       if (!value) {
         cancel();
@@ -31,6 +32,7 @@ export function progressReporter(
       }
       if (
         file !== value.entry.id ||
+        previousPhase !== value.recovery?.phase ||
         value.bytes === value.total ||
         performance.now() - last >= interval
       ) {

@@ -173,8 +173,10 @@ describe("sender transfer events", () => {
           .receive(manifest.entries[0], sink())
           .catch((error) => error);
         await writing.promise;
-        if (reason === "stop") host.stop();
-        else if (reason === "disconnect") client.close();
+        if (reason === "stop") {
+          host.stop();
+          client.close();
+        } else if (reason === "disconnect") client.close();
         else await vi.advanceTimersByTimeAsync(60_000);
         gate.resolve();
         expect(await download).toBeInstanceOf(Error);
@@ -220,7 +222,9 @@ describe("sender transfer events", () => {
       ]);
       rejectEnd = true;
       await expect(
-        client.receive(manifest.entries[0], sink()),
+        client.receive(manifest.entries[0], sink(), (p) => {
+          if (p.recovery) client.close();
+        }),
       ).rejects.toThrow();
       expect(events.at(-1)).toMatchObject({ state: "interrupted" });
       expect(events.filter((e) => e.state === "sent")).toHaveLength(1);
