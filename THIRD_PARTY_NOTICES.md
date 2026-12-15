@@ -13,4 +13,6 @@ TailShare uses the following open-source components. Their license text is distr
 - Lucide, ISC. Interface icons.
 - Chakra Petch and IBM Plex Sans, SIL Open Font License. Self-hosted through @fontsource.
 
+The optional [Linux sender](cli/README.md) uses Tailcat, Charm's Bubble Tea, Bubbles, Huh and Lip Gloss, pflag, bbolt, and Go support modules. [The packaging script](cli/package-linux.sh) collects the Go runtime license and the license files of linked third-party modules for each target architecture into the corresponding archive.
+
 Transitive Go dependency licenses remain in their module distributions. A distributor should retain all required notices when packaging or modifying dependencies.

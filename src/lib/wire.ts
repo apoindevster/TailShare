@@ -19,6 +19,11 @@ export class ConnectionError extends Error {
     this.name = "ConnectionError";
   }
 }
+export class LiveFileChanged extends Error {
+  constructor() {
+    super("The shared files changed. Refresh the file list and try again.");
+  }
+}
 export function controlMessage(frame: {
   type: number;
   data: Uint8Array;
@@ -27,6 +32,8 @@ export function controlMessage(frame: {
   const value = JSON.parse(decoder.decode(frame.data));
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw new Error("Invalid control message.");
+  if (value.type === "error" && value.code === "changed")
+    throw new LiveFileChanged();
   if (value.type === "error")
     throw new (value.code === "busy" ? ConnectionError : Error)(
       typeof value.message === "string"

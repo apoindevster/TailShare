@@ -1,0 +1,425 @@
+//go:build linux
+
+package share
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tailscale/tailcat"
+	"golang.org/x/sys/unix"
+)
+
+var offline = network{testIdentity, func(context.Context, *tailcat.PrivateKey, func(net.Conn)) (io.Closer, error) {
+	return io.NopCloser(strings.NewReader("")), nil
+}}
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+func start(t *testing.T, paths Paths) *manager {
+	t.Helper()
+	m, err := newManager(paths, offline)
+	check(t, err)
+	return m
+}
+func ask(t *testing.T, m *manager, q Request) Result {
+	t.Helper()
+	r, err := m.handle(t.Context(), q)
+	check(t, err)
+	return r
+}
+func publish(t *testing.T, m *manager, limit int) (string, string) {
+	t.Helper()
+	name := filepath.Join(t.TempDir(), "live.bin")
+	check(t, os.WriteFile(name, bytes.Repeat([]byte{3}, chunk*4), 0600))
+	r := ask(t, m, Request{Action: "share", Paths: []string{name}, Duration: 3600000, Limit: limit})
+	values, err := url.ParseQuery(r.Key)
+	check(t, err)
+	if r.Link != site+"#"+r.Key || len(values.Get("key")) != 64 || values.Get("share") == "" {
+		t.Fatal("invalid invitation")
+	}
+	return r.Shares[0].ID, values.Get("key")
+}
+
+func TestDurablePolicy(t *testing.T) {
+	paths := testPaths(t)
+	m := start(t, paths)
+	id, token := publish(t, m, 1)
+	link := ask(t, m, Request{Action: "links", ID: id}).Link
+	original := ask(t, m, Request{Action: "list"}).Shares[0]
+	paused := ask(t, m, Request{Action: "pause", ID: id})
+	if paused.Shares[0].State != "Paused" {
+		t.Fatal("pause")
+	}
+	m.close()
+	for _, path := range []string{filepath.Join(paths.Config, "master.key"), filepath.Join(paths.State, "state.db")} {
+		fi, err := os.Stat(path)
+		check(t, err)
+		if fi.Mode().Perm() != 0600 {
+			t.Fatal("incorrect permissions")
+		}
+		b, err := os.ReadFile(path)
+		check(t, err)
+		if bytes.Contains(b, []byte(token)) || bytes.Contains(b, []byte("live.bin")) || bytes.Contains(b, []byte("privkey:")) {
+			t.Fatal("plaintext state")
+		}
+	}
+	m = start(t, paths)
+	if ask(t, m, Request{Action: "list"}).Shares[0].State != "Paused" {
+		t.Fatal("pause lost on restart")
+	}
+	for _, q := range []Request{{Action: "links", ID: id}, {Action: "remove", ID: id}, {Action: "extend", ID: id, Until: original.Expires - 100}} {
+		if _, err := m.handle(t.Context(), q); err == nil {
+			t.Fatal("unexpected operation allowed", q.Action)
+		}
+	}
+	ask(t, m, Request{Action: "resume", ID: id})
+	next := ask(t, m, Request{Action: "extend", ID: id, Duration: 60000})
+	if next.Shares[0].Expires != original.Expires+60000 || ask(t, m, Request{Action: "links", ID: id}).Link != link {
+		t.Fatal("extension changed link or wrong deadline")
+	}
+	ask(t, m, Request{Action: "revoke", ID: id})
+	m.close()
+	m = start(t, paths)
+	defer m.close()
+	if m.items[id].Identity != nil || m.items[id].Token != "" || m.items[id].run != nil {
+		t.Fatal("revocation left credential or listener")
+	}
+	if _, err := m.handle(t.Context(), Request{Action: "resume", ID: id}); err == nil {
+		t.Fatal("revoked share revived")
+	}
+	ask(t, m, Request{Action: "remove", ID: id})
+	if len(ask(t, m, Request{Action: "list"}).Shares) != 0 {
+		t.Fatal("history not cleared")
+	}
+	if _, err := os.Stat(original.Sources[0].Path); err != nil {
+		t.Fatal("source was removed")
+	}
+}
+
+func TestExpiryAcrossDowntimeAndKeyLoss(t *testing.T) {
+	paths := testPaths(t)
+	m := start(t, paths)
+	id, _ := publish(t, m, 1)
+	m.mu.Lock()
+	r := m.items[id].record
+	r.Expires = time.Now().Add(-time.Second).UnixMilli()
+	err := m.store.save(r)
+	m.mu.Unlock()
+	check(t, err)
+	m.close()
+	m = start(t, paths)
+	if m.items[id].Ended != "Expired" || m.items[id].run != nil {
+		t.Fatal("expired share restored")
+	}
+	m.close()
+	key := filepath.Join(paths.Config, "master.key")
+	check(t, os.Remove(key))
+	if db, err := openStore(paths); err == nil {
+		db.db.Close()
+		t.Fatal("regenerated key for existing database")
+	}
+	check(t, os.WriteFile(key, make([]byte, 32), 0600))
+	if other, err := newManager(paths, offline); err == nil {
+		other.close()
+		t.Fatal("loaded with wrong key")
+	}
+	check(t, os.Chmod(key, 0644))
+	if db, err := openStore(paths); err == nil {
+		db.db.Close()
+		t.Fatal("accepted insecure key")
+	}
+}
+
+func connect(t *testing.T, m *manager, id, token string, resume any) net.Conn {
+	t.Helper()
+	a, b := net.Pipe()
+	t.Cleanup(func() { b.Close() })
+	check(t, b.SetDeadline(time.Now().Add(5*time.Second)))
+	m.mu.Lock()
+	s := m.items[id]
+	run := s.run
+	m.mu.Unlock()
+	m.accept(s, run, a)
+	send(t, b, message{Type: "hello", Version: 1, Token: token, Resume: resume, ExpiryUpdates: true})
+	return b
+}
+func send(t *testing.T, c net.Conn, msg message) {
+	t.Helper()
+	b, err := json.Marshal(msg)
+	check(t, err)
+	header := []byte{1, 0, 0, 0, 0}
+	binary.BigEndian.PutUint32(header[1:], uint32(len(b)))
+	_, err = c.Write(append(header, b...))
+	check(t, err)
+}
+func frame(t *testing.T, c net.Conn) (byte, []byte) {
+	t.Helper()
+	var header [5]byte
+	_, err := io.ReadFull(c, header[:])
+	check(t, err)
+	n := binary.BigEndian.Uint32(header[1:])
+	if n > maxManifest {
+		t.Fatal("oversized response")
+	}
+	b := make([]byte, n)
+	_, err = io.ReadFull(c, b)
+	check(t, err)
+	return header[0], b
+}
+
+type response struct {
+	Type, Code, ResumeToken string
+	Entries                 []entry
+	ExpiresAt               int64
+}
+
+func read(t *testing.T, c net.Conn, kind string) response {
+	t.Helper()
+	k, b := frame(t, c)
+	var r response
+	check(t, json.Unmarshal(b, &r))
+	if k != 1 || r.Type != kind {
+		t.Fatalf("expected %s, got %s (%s)", kind, r.Type, r.Code)
+	}
+	return r
+}
+func expectClosed(t *testing.T, c net.Conn) {
+	t.Helper()
+	if _, err := c.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected EOF, got %v", err)
+	}
+}
+
+func TestOneVisitWithReconnectAndGracefulExit(t *testing.T) {
+	paths := testPaths(t)
+	m := start(t, paths)
+	id, token := publish(t, m, 1)
+	expectClosed(t, connect(t, m, id, random(32), true))
+	read(t, connect(t, m, id, token, random(32)), "error")
+	if ask(t, m, Request{Action: "list"}).Shares[0].Uses != 0 {
+		t.Fatal("failed auth spent a visit")
+	}
+	b := connect(t, m, id, token, true)
+	manifest := read(t, b, "manifest")
+	if len(manifest.ResumeToken) != 64 {
+		t.Fatal("missing ticket")
+	}
+	read(t, connect(t, m, id, token, true), "error")
+	b.Close()
+	m.close()
+	m = start(t, paths)
+	defer m.close()
+	b = connect(t, m, id, token, manifest.ResumeToken)
+	if r := read(t, b, "manifest"); r.ResumeToken != manifest.ResumeToken {
+		t.Fatal("ticket lost on restart")
+	}
+	ask(t, m, Request{Action: "extend", ID: id, Duration: 120000})
+	if read(t, b, "expiry").ExpiresAt != manifest.ExpiresAt+120000 {
+		t.Fatal("missing live update")
+	}
+	replacement := connect(t, m, id, token, manifest.ResumeToken)
+	read(t, replacement, "manifest")
+	expectClosed(t, b)
+	send(t, replacement, message{Type: "bye"})
+	read(t, replacement, "bye")
+	expectClosed(t, replacement)
+	summary := ask(t, m, Request{Action: "list"}).Shares[0]
+	if summary.Uses != 1 || summary.State != "Exhausted" {
+		t.Fatal("visit leaked or double-counted", summary.State, summary.Uses)
+	}
+}
+func TestFileChangedMidstream(t *testing.T) {
+	m := start(t, testPaths(t))
+	defer m.close()
+	id, token := publish(t, m, 1)
+	b := connect(t, m, id, token, true)
+	manifest := read(t, b, "manifest")
+	get := message{Type: "get", ID: manifest.Entries[0].ID}
+	send(t, b, get)
+	read(t, b, "start")
+	if k, data := frame(t, b); k != 2 || len(data) != chunk {
+		t.Fatal("bad chunk")
+	}
+	r := ask(t, m, Request{Action: "list"})
+	if len(r.Transfers) != 1 || r.Transfers[0].State != "Sending" {
+		t.Fatal("missing progress")
+	}
+	path := r.Shares[0].Sources[0].Path
+	check(t, os.WriteFile(path, bytes.Repeat([]byte{5}, 4*chunk), 0600))
+	for i := 0; i < 3; i++ {
+		if k, _ := frame(t, b); k != 2 {
+			t.Fatal("expected file frame")
+		}
+	}
+	if read(t, b, "error").Code != "changed" {
+		t.Fatal("committed a mixed file")
+	}
+	if ask(t, m, Request{Action: "list"}).Transfers[0].State != "Interrupted" {
+		t.Fatal("incorrect outcome")
+	}
+	for _, q := range []message{
+		{Type: "get", ID: "../outside"}, {Type: "get", ID: get.ID, Offset: 1},
+		{Type: "get", ID: get.ID, Offset: chunk, Prefix: random(32)},
+	} {
+		b = connect(t, m, id, token, manifest.ResumeToken)
+		read(t, b, "manifest")
+		send(t, b, q)
+		if q.Prefix != "" {
+			read(t, b, "checking")
+		}
+		read(t, b, "error")
+	}
+}
+func TestExpiryInterruptsActiveTransfer(t *testing.T) {
+	m := start(t, testPaths(t))
+	defer m.close()
+	id, token := publish(t, m, 1)
+	b := connect(t, m, id, token, true)
+	manifest := read(t, b, "manifest")
+	send(t, b, message{Type: "get", ID: manifest.Entries[0].ID})
+	read(t, b, "start")
+	m.mu.Lock()
+	m.items[id].Expires = time.Now().UnixMilli() - 1
+	m.mu.Unlock()
+	m.tick()
+	// A write already in progress may reach the socket before cancellation.
+	for {
+		_, err := b.Read(make([]byte, chunk+5))
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				t.Fatal(err)
+			}
+			break
+		}
+	}
+	if _, err := m.handle(t.Context(), Request{Action: "extend", ID: id, Duration: 1000}); err == nil {
+		t.Fatal("revived expired share")
+	}
+}
+func TestLiveCatalogBoundaries(t *testing.T) {
+	d := t.TempDir()
+	root := filepath.Join(d, "Album")
+	check(t, os.Mkdir(root, 0700))
+	file := filepath.Join(root, "hello")
+	secret := filepath.Join(d, "secret")
+	check(t, os.WriteFile(file, []byte("v1"), 0600))
+	check(t, os.WriteFile(secret, []byte("secret"), 0600))
+	check(t, os.Link(secret, filepath.Join(root, "alias")))
+	check(t, os.Symlink(secret, filepath.Join(root, "sym")))
+	check(t, os.WriteFile(filepath.Join(root, ".hidden"), nil, 0600))
+	check(t, unix.Mkfifo(filepath.Join(root, "pipe"), 0600))
+	s, err := sources([]string{root})
+	check(t, err)
+	cat, err := scan(s, nil, true)
+	check(t, err)
+	if len(cat.Entries) != 2 || cat.Files != 1 || cat.Entries[1].Path != "Album/hello" {
+		t.Fatal("exposed unexpected path")
+	}
+	if _, err := scan(s, []string{root}, true); err == nil {
+		t.Fatal("exposed private path")
+	}
+	for _, unsafe := range []string{".env", "a:b", "CON", "bad.", "a\n", "a\u202e", "a\\b", "e\u0301"} {
+		if safeName(unsafe) {
+			t.Fatal("accepted unsafe filename")
+		}
+	}
+	check(t, os.WriteFile(filepath.Join(root, "HELLO"), nil, 0600))
+	if _, err := scan(s, nil, true); err == nil {
+		t.Fatal("case collision")
+	}
+	separate, err := sources([]string{file, filepath.Join(root, "HELLO")})
+	check(t, err)
+	check(t, os.Remove(file))
+	if _, err := scan(separate[:1], nil, true); err == nil {
+		t.Fatal("missing file accepted at creation")
+	}
+	check(t, os.Rename(root, root+"-old"))
+	check(t, os.Symlink(root+"-old", root))
+	if _, err := openLocal(filepath.Join(root, "HELLO")); err == nil {
+		t.Fatal("followed substituted parent")
+	}
+	cat, err = scan(s, nil, false)
+	check(t, err)
+	if len(cat.Entries) != 0 {
+		t.Fatal("symlinked root exposed")
+	}
+	check(t, os.Remove(root))
+	check(t, os.Rename(root+"-old", root))
+	check(t, os.WriteFile(filepath.Join(root, "new"), []byte("v2"), 0600))
+	cat, err = scan(s, nil, false)
+	check(t, err)
+	if cat.Files != 2 || cat.Size != 2 {
+		t.Fatal("live updates missing")
+	}
+	other := filepath.Join(d, "another")
+	check(t, os.WriteFile(other, nil, 0600))
+	cat, err = scan(append(separate[:1], Source{Path: other}), nil, false)
+	check(t, err)
+	if cat.Files != 1 || cat.Entries[0].Path != "another" {
+		t.Fatal("deletion hid other sources")
+	}
+}
+func TestRuntimeFallback(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p, err := UserPaths()
+	check(t, err)
+	if p.Runtime != p.State {
+		t.Fatal("missing runtime directory should fall back to state")
+	}
+}
+
+func TestPrivateSocket(t *testing.T) {
+	paths := testPaths(t)
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, paths, offline) }()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := Call(paths, Request{Action: "list"}); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("daemon did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	fi, err := os.Stat(paths.socket())
+	check(t, err)
+	if fi.Mode().Perm() != 0600 {
+		t.Fatal("insecure socket")
+	}
+	dir := t.TempDir()
+	out, err := Call(paths, Request{Action: "share", Paths: []string{dir}})
+	check(t, err)
+	if out.Key == "" || len(out.Shares) != 1 {
+		t.Fatal("missing result")
+	}
+	list, err := Call(paths, Request{Action: "list"})
+	check(t, err)
+	if list.Key != "" || list.Link != "" || len(list.Shares) != 1 {
+		t.Fatal("unsafe list")
+	}
+	stop()
+	check(t, <-done)
+	if _, err := Call(paths, Request{Action: "list"}); !errors.Is(err, ErrOffline) {
+		t.Fatal("socket still active")
+	}
+}

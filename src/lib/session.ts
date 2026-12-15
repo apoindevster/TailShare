@@ -14,6 +14,7 @@ import {
 import {
   CHUNK,
   ConnectionError,
+  LiveFileChanged,
   controlMessage,
   Wire,
   type Connection,
@@ -536,6 +537,7 @@ export class ShareClient {
   private wire?: Wire;
   private inbox?: ControlInbox;
   private expiryUpdates = false;
+  private liveFiles = false;
   private retime?: () => void;
   private renewed?: () => void;
   private busy = false;
@@ -559,7 +561,23 @@ export class ShareClient {
       throw error;
     }
   }
-  private async open(resuming: boolean) {
+  get canRefresh() {
+    return this.liveFiles && !!this.resumeToken && !this.stopped;
+  }
+  // Only explicit refresh can replace the approved manifest. A transfer
+  // reconnect must still verify its original file set and saved prefix.
+  async refresh() {
+    if (!this.canRefresh || this.busy || this.timeLeft === 0)
+      throw new Error("Cannot refresh this share.");
+    this.busy = true;
+    try {
+      await this.open(true, true);
+      return this.manifest!;
+    } finally {
+      this.busy = false;
+    }
+  }
+  private async open(resuming: boolean, refresh = false) {
     const invite = this.invite;
     if (!invite || this.stopped) throw new Error("Connection cancelled.");
     this.inbox?.close();
@@ -597,8 +615,7 @@ export class ShareClient {
         resuming &&
         (message.resumeToken !== this.resumeToken ||
           manifest.version !== this.manifest!.version ||
-          JSON.stringify(manifest.entries) !==
-            JSON.stringify(this.manifest!.entries) ||
+          (message.liveFiles === true) !== this.liveFiles ||
           (manifest.expiresAt !== this.manifest!.expiresAt &&
             !(
               this.expiryUpdates &&
@@ -609,11 +626,23 @@ export class ShareClient {
         throw new Error(
           "The share changed while reconnecting. Download discarded.",
         );
+      if (
+        resuming &&
+        !refresh &&
+        JSON.stringify(manifest.entries) !==
+          JSON.stringify(this.manifest!.entries)
+      ) {
+        if (this.liveFiles) throw new LiveFileChanged();
+        throw new Error(
+          "The share changed while reconnecting. Download discarded.",
+        );
+      }
       if (message.resumeToken !== undefined && !isToken(message.resumeToken))
         throw new Error("Invalid reconnect credentials.");
       this.resumeToken = message.resumeToken as string | undefined;
       const previous = this.manifest?.expiresAt;
       this.manifest = manifest;
+      this.liveFiles = message.liveFiles === true;
       this.expiryUpdates = expiryUpdates;
       if (expiryUpdates)
         this.inbox = new ControlInbox(wire, (control) => {
@@ -927,7 +956,10 @@ export class ShareClient {
         }
       }
     } catch (error) {
-      this.close();
+      if (error instanceof LiveFileChanged && this.canRefresh) {
+        this.inbox?.close();
+        this.wire?.close();
+      } else this.close();
       await sink.abort().catch(() => {});
       throw error;
     } finally {

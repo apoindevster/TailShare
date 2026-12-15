@@ -34,3 +34,9 @@ transport/.build/
 Thumbs.db
 *.log
 coverage/
+
+# Linux daemon development binaries and local test state
+cli/.build/
+cli/tailshare
+cli/**/state.db
+cli/**/control.sock

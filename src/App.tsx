@@ -155,6 +155,10 @@ export function App() {
     selected.has(e.id),
   );
   const active = !!invite || connected;
+  const liveShare =
+    connected &&
+    client.current instanceof ShareClient &&
+    client.current.canRefresh;
   const connectionPaused =
     !!progress?.recovery && progress.recovery.phase !== "checking";
   useEffect(() => {
@@ -279,7 +283,9 @@ export function App() {
       setPath("");
       setSearch("");
       setSelected(new Set());
-      setConfirmDownload(fromLink && parsed.kind === "browser");
+      setConfirmDownload(
+        fromLink && parsed.kind === "browser" && manifest.entries.length > 0,
+      );
       setNotice(
         parsed.kind === "cli"
           ? `Connected to CLI share. Choose what you want to download.${skipped ? ` Symbolic links and special files skipped: ${skipped}.` : ""}`
@@ -480,6 +486,30 @@ export function App() {
         ),
       ),
     }));
+  }
+  async function refreshLiveShare() {
+    const receiver = client.current;
+    if (!(receiver instanceof ShareClient) || !receiver.canRefresh || busy)
+      return;
+    const current = generation.current;
+    clearFeedback();
+    setBusy("Refreshing shared files");
+    try {
+      const { entries } = await receiver.refresh();
+      if (generation.current !== current) return;
+      setRemote(entries);
+      if (!entries.some((e) => e.path === path && e.kind === "directory"))
+        setPath("");
+      setSelected(new Set());
+      setSearch("");
+      setNotice(
+        "File list refreshed. Review the latest files before downloading.",
+      );
+    } catch (error) {
+      if (generation.current === current) setError(errorMessage(error));
+    } finally {
+      if (generation.current === current) setBusy("");
+    }
   }
   async function browseCLI(folder = cliFolder, index = 0, refresh = false) {
     const receiver = client.current;
@@ -1038,6 +1068,23 @@ export function App() {
                         </p>
                       </div>
                     )}
+                    {liveShare && (
+                      <div className="cli-pagination">
+                        <div className="cli-page-controls">
+                          <button
+                            className="button secondary"
+                            disabled={!!busy}
+                            onClick={() => void refreshLiveShare()}
+                          >
+                            Refresh file list
+                          </button>
+                        </div>
+                        <p>
+                          Live share · Refresh to see new or edited files
+                          without using another visit.
+                        </p>
+                      </div>
+                    )}
                     <div className="file-summary">
                       <span>
                         {cliSource
@@ -1242,8 +1289,11 @@ export function App() {
                         : progress.recovery.phase === "waiting"
                           ? "Waiting for the sender. Retrying automatically…"
                           : `Connection interrupted. Reconnecting (attempt ${progress.recovery.attempt})…`}{" "}
-                      Keep both pages open. Received bytes are retained until
-                      you cancel or the share expires.
+                      {liveShare
+                        ? "Keep this page open."
+                        : "Keep both pages open."}{" "}
+                      Received bytes are retained until you cancel or the share
+                      expires.
                     </p>
                     {progress.recovery.phase !== "checking" && (
                       <button
@@ -1401,9 +1451,11 @@ export function App() {
                 <p className="session-description">
                   {connectionPaused
                     ? "The connection is paused. Keep this page open while we wait for the sender."
-                    : cliSource
-                      ? "You’re browsing a Tailcat CLI share. Downloads are read-only; keep the sender’s CLI running."
-                      : "You’re connected to the sender. Browse their selection and take what you need."}
+                    : liveShare
+                      ? "You’re browsing a live Linux share. Refresh the file list to see changes from the sender."
+                      : cliSource
+                        ? "You’re browsing a Tailcat CLI share. Downloads are read-only; keep the sender’s CLI running."
+                        : "You’re connected to the sender. Browse their selection and take what you need."}
                 </p>
                 <div className="connection-badge">
                   <LockKeyhole size={18} />{" "}
@@ -1537,9 +1589,11 @@ export function App() {
             )}
             {active && activeUntil === null && (
               <div className="expires-at">
-                {cliSource
-                  ? "Available while the sender’s CLI is running."
-                  : "No time limit · Keep the sender’s tab open."}
+                {liveShare
+                  ? "No time limit · Available while the daemon is online."
+                  : cliSource
+                    ? "Available while the sender’s CLI is running."
+                    : "No time limit · Keep the sender’s tab open."}
               </div>
             )}
             {invite && activeUntil !== null && activeUntil > 0 && (
@@ -1576,11 +1630,13 @@ export function App() {
               <p>
                 {sendingToCLI
                   ? "Keep this browser in the foreground and the recipient’s CLI running until the upload finishes."
-                  : cliSource
-                    ? "Keep this browser open and the sender’s CLI online until the download finishes."
-                    : mode === "receive" && !connected
-                      ? "Keep this browser open and the sender’s browser or CLI online until the download finishes."
-                      : "Keep both browsers open and awake until the download finishes."}
+                  : liveShare
+                    ? "Keep this page open until the download finishes. The sender can close their browser and leave the Linux daemon running."
+                    : cliSource
+                      ? "Keep this browser open and the sender’s CLI online until the download finishes."
+                      : mode === "receive" && !connected
+                        ? "Keep this browser open and the sender’s browser or CLI online until the download finishes."
+                        : "Keep both browsers open and awake until the download finishes."}
               </p>
             </div>
           </aside>
@@ -1629,17 +1685,19 @@ export function App() {
               The link grants access to the selected files. Share it privately.
               Credentials stay in the URL fragment and are removed from the
               recipient’s address bar after opening; extensions and anyone with
-              the link may still see them. Stopping a share revokes future
-              access, but cannot remove files already downloaded.
+              the link may still see them. Revoking a share prevents future
+              access. It cannot remove files already downloaded. A live Linux
+              share includes future additions to shared folders.
             </p>
             <p>
-              Browser shares are checked with SHA-256. CLI shares use
-              authenticated SFTP and check file size and modification time; they
-              do not provide a separate sender checksum. Downloads are saved as
-              files, never previewed or executed here. Neither check guarantees
-              the sender’s files are safe. ZIP preserves folder paths.
-              Directory-picker fallbacks may omit empty folders. Background tabs
-              and locked phones may pause or disconnect a transfer.
+              Browser and Linux daemon shares are checked with SHA-256. Shares
+              from tailcat serve use authenticated SFTP and check file size and
+              modification time. They do not provide a separate sender checksum.
+              Downloads are saved as files, never previewed or executed here.
+              Neither check guarantees the sender’s files are safe. ZIP
+              preserves folder paths. Directory-picker fallbacks may omit empty
+              folders. Background tabs and locked phones may pause or disconnect
+              a transfer.
             </p>
             <p>
               CLI uploads confirm writes and the receiver’s reported file size,

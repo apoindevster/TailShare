@@ -1,0 +1,65 @@
+name: Linux sender
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["cli/v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test-and-package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: cli/go.mod
+          cache-dependency-path: |
+            cli/go.sum
+            transport/go.sum
+      - name: Check the Linux sender
+        working-directory: cli
+        run: |
+          test -z "$(gofmt -l cmd internal)"
+          go mod tidy -diff
+          go mod verify
+          go vet ./...
+          go test -race ./...
+          GOBIN="$RUNNER_TEMP/bin" go install -trimpath ./cmd/tailshare
+          "$RUNNER_TEMP/bin/tailshare" --help
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - name: Build the static receiver for interoperability testing
+        run: |
+          npm ci
+          npm run build
+          npm run check:dist
+          npx playwright install --with-deps chromium
+      - name: Test the Go sender against the browser over private loopback DERP
+        working-directory: cli
+        env:
+          TAILSHARE_BROWSER_TEST: "1"
+        run: go test -count=1 -timeout=150s -run '^TestBrowser$' ./internal/share
+      - name: Package Linux amd64 and arm64
+        run: bash cli/package-linux.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tailshare-linux
+          include-hidden-files: true
+          if-no-files-found: error
+          path: |
+            cli/.build/*.tar.gz
+            cli/.build/SHA256SUMS

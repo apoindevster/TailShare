@@ -1,18 +1,20 @@
 # TailShare
 
-Encrypted file sharing between browsers and the Tailcat CLI, with directory browsing and downloads as separate files or ZIP. No account, application backend, or hosted file storage.
+Encrypted file sharing between browsers, the optional Linux sender, and the Tailcat CLI, with directory browsing and downloads as separate files or ZIP. No account, hosted application backend, or hosted file storage.
 
 **[Open TailShare in your browser](https://apoindevster.github.io/TailShare/)** — use the live app on GitHub Pages without installing anything.
+
+**[Install the Linux sender](cli/README.md)** to share live files or folders while your browser and terminal are closed. Manage links, expiry, and uploads in a terminal UI or with scriptable commands.
 
 [![TailShare's neon desktop interface, with file and folder selection, browser or CLI destination, and share expiry controls.](docs/images/tailshare.png)](https://apoindevster.github.io/TailShare/)
 
 TailShare is a static web application built with React, TypeScript, and [Tailcat](https://github.com/tailscale/tailcat) compiled to Go WebAssembly. Inspired by [Tailcatchat](https://github.com/tailscale/tailcatchat).
 
-Browser Tailcat currently carries encrypted traffic through public DERP relays. “No backend” does **not** mean no network infrastructure: the static host serves the app and WASM, `tailcat.dev` supplies the relay map, and DERP carries end-to-end encrypted streams. Both endpoints must remain online and awake: two browsers, or a browser and a sender running `tailcat serve files` or recipient running `tailcat recv`.
+Browser Tailcat currently carries encrypted traffic through public DERP relays. The static host serves the app and WASM, `tailcat.dev` supplies the relay map, and DERP carries end-to-end encrypted streams. Both endpoints must remain online and awake. The sender can be a browser, the Linux daemon, or `tailcat serve files`. A browser can also send to `tailcat recv`.
 
 ## Run locally
 
-Use Node 22.12+ (Node 24 recommended), npm 10+, and Go 1.27.4+. A Go installation supporting automatic toolchain downloads will obtain the version declared in `transport/go.mod`.
+Use Node 22.12+ (Node 24 recommended), npm 10+, and Go 1.27.5+. A Go installation supporting automatic toolchain downloads will obtain the version declared in `transport/go.mod`.
 
 ```sh
 npm ci
@@ -46,6 +48,23 @@ The sender's **Uploads** list shows each requested file with its path, recipient
 Progress and the live **Data sent** total count file payload bytes after transport writes succeed. The total includes partial transfers, repeat requests, and transfers to multiple recipients, so it can exceed the selected files' combined size. The already-received prefix of a resumed attempt is excluded from the total. **Sent** means the file was handed to the connection; it does not acknowledge the recipient's verification or save. If the recipient chooses ZIP, the sender still sees each source file because the recipient assembles the archive.
 
 Stop sharing or timed expiry marks active uploads **Interrupted**. A recipient disconnect may not appear until a write fails or times out. Creating a fresh share, changing the selected files, or reloading the page resets the history and byte total. Browser-to-CLI transfers keep their existing upload progress and acknowledgement behavior.
+
+## Share from Linux without an open browser
+
+From a checkout on Linux, install the standalone Go command. Place your Go binary directory on `PATH` first.
+
+```sh
+(cd cli && go install -trimpath ./cmd/tailshare)
+tailshare service install
+tailshare service enable --now
+tailshare tui
+```
+
+Press **n** to create a live share. Review every selected path, choose an expiry and visit limit, then copy the link or key. **q** detaches the manager. The user service continues serving while the machine is awake and online. To stop and disable it, use `tailshare service disable --now`.
+
+New files added to a shared folder become accessible under the same invitation. Connected recipients can **Refresh file list** without using another visit. If a file changes during download, refresh and retry. A daemon share starts with its own link. Closing a browser-hosted sender still ends that browser share.
+
+See the [Linux guide](cli/README.md) for Go installation from GitHub, foreground operation without systemd, logout behavior, command examples, local state, and file restrictions.
 
 ## Add to your phone's home screen
 
@@ -184,12 +203,14 @@ Browser profiles are desktop Chromium, Firefox, WebKit, and mobile Chrome/Safari
 Go dependency scanning (build the scanner with a toolchain at least as new as the project):
 
 ```sh
-GOTOOLCHAIN=go1.27.4 go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
+GOTOOLCHAIN=go1.27.5 go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
 cd transport
 GOOS=js GOARCH=wasm govulncheck -tags="$(cat build-tags.txt),ts_omit_exec,ts_omit_ssh,ts_omit_sftp" ./...
 ```
 
 ## Architecture
+
+The [Linux sender](cli/) is a separate Go module. Its [workflow](.github/workflows/cli.yml) tests an actual native sender against the production browser build on a private relay, then packages Linux amd64 and arm64 archives. GitHub Pages and Cloudflare Pages use only the static `dist/` output. No daemon, native binary, or private state is deployed with the site.
 
 - `src/lib/model.ts`: virtual file tree, manifest validation, safe paths, fragment capabilities.
 - `src/lib/picker.ts`: local picker and recursive drop enumeration. Only selected `File` objects are retained.
@@ -263,7 +284,7 @@ Use these project settings:
 | Build command | `npm ci && npm test && npm run build && npm run check:dist` |
 | Build output directory | `dist` |
 | `NODE_VERSION` | `24.19.0` (also recorded in `.node-version`) |
-| `GO_VERSION` | `1.27.4` (match `transport/go.mod`) |
+| `GO_VERSION` | `1.27.5` (match `transport/go.mod`) |
 | `SKIP_DEPENDENCY_INSTALL` | `true` (the build command runs `npm ci`) |
 
 Set the environment variables for both production and preview builds. The [build image settings](https://developers.cloudflare.com/pages/configuration/build-image/) support Node/Go overrides and skipping automatic installation; the [build configuration guide](https://developers.cloudflare.com/pages/configuration/build-configuration/) explains output directories. Enable the project's build cache to reuse dependencies. Go is needed during the build only.

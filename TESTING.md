@@ -1,5 +1,20 @@
 # Verification record
 
+## Linux sender and live browser shares (2026-12-15)
+
+Local verification used Go 1.27.5, Node 24 and the repository's Playwright profiles. See the [Linux guide](cli/README.md) for reproduction steps.
+
+| Check | Result |
+| --- | --- |
+| Linux daemon and terminal | Eleven offline tests passed under the race detector, including encrypted restart, key loss, visit accounting, connection replacement, active expiry, changing files, unsafe paths, local socket permissions, service commands and TUI navigation. Both Go modules passed race tests. The CLI passed `go vet`, module verification and tidy checks. |
+| Browser interoperability | The opt-in `TestBrowser` passed twice under the race detector using the real Go sender, production WASM, a private loopback TLS DERP relay and Chromium with Pixel 7 emulation. It verified the invitation after a daemon restart, a forced outage and nonzero verified resume, live edits, additions and removals, a ZIP with nested paths, link confirmation and key-only browsing. |
+| Installation and service | Local `go install` and installation of a versioned module via a temporary local Go proxy succeeded. The manager and daemon ran in separate terminals with isolated XDG paths. The generated unit passed `systemd-analyze --user verify`. Service actions were tested with a stand-in for systemctl. No login service was enabled. |
+| Packaging and static hosting | Static Linux amd64 and arm64 builds and archive checksums passed. The amd64 executable ran locally. The Linux workflow passed actionlint. `npm run build` and `npm run check:dist` passed with only approved static assets. |
+| Browser regressions | 184 unit tests and 61 ordinary Playwright checks passed. The 59 opt-in or profile-specific skips include public-relay and benchmark scenarios. No physical mobile device was used. |
+| Dependency scan | `govulncheck` v1.9.0 reported no vulnerabilities for the Linux CLI or the browser transport with its production WASM build tags. |
+
+## Earlier browser verification
+
 Verified locally on 2026-11-12 using Node 24, Go 1.27.4, and Playwright 1.65.0.
 
 The latest CLI pagination checks are recorded under **On-demand CLI directories (2026-11-13)** below. Earlier records retain their original scope and date.
