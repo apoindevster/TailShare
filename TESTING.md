@@ -192,3 +192,51 @@ TAILSHARE_BENCHMARK=1 npm run test:e2e -- tests/e2e/performance.spec.ts --projec
 ```
 
 The ignored Playwright output directories contain `throughput.json` or `measurements.json`. Read gaps and approximate MiB checkpoints include protocol framing. The sample is too small to estimate a service-wide failure rate.
+
+## Large single-file transfers and interruptions (2026-12-14)
+
+The opt-in `large-file.spec.ts` test uses a Linux desktop Chromium sender, a Chromium receiver emulating a Pixel 7 and the production site build. Each endpoint runs its own Tailcat/WASM worker. A test-only Go process serves the build and a real DERP relay over loopback TLS on two local ports. Each browser can reach its own port, so the test can interrupt either endpoint independently. No test traffic goes through public relays. No test server, alternate relay settings or instrumentation ship in the web bundle.
+
+The receiver replaces the OS file picker with a handle in Chromium's origin-private file system in a disposable disk-backed profile. The app streams to a real writable file, checks its SHA-256 and closes it. Outside the timing window the test reads the committed file back and compares independent SHA-256 digests of every 4 MiB block against the random source. It checks that each resume offset equals the number of bytes already written and that a one-use share still counts one visit. The source, receiver profile and relay are temporary. Results in ignored `large-file.json` files contain only measurements.
+
+The fault runs close the selected endpoint's relay WebSocket at 25% and refuse its relay connections for eight seconds by default. The TCP stream can survive this. At 75% the test separately severs the receiver's file stream to force an application-level resume. These two interruptions exercise different recovery paths.
+
+### One 1 GB file
+
+| Test | End-to-end time | Delay after relay interruption | Delay at 75% |
+| --- | ---: | ---: | ---: |
+| No interruption | 135.0 s | — | — |
+| 8 s receiver outage, existing behavior | 241.6 s | 65.0 s, then 28.9 s | 10.4 s |
+| 8 s receiver outage, experimental retry armed but never triggered | 158.3 s | 12.6 s | 10.2 s |
+| 30 s receiver outage, experimental chunk retry triggered | 181.8 s | 34.4 s | 11.2 s |
+
+The uninterrupted run averaged 7.41 MB/s. Each successive 100 MB took about 13–14 s throughout the file. The two runs with eight-second outages used the same fault schedule. After a few MB of queued data drained, one transfer delivered just one complete 64 KiB chunk between two long gaps. The second transfer recovered on its own in under 13 s. Neither used an application-level retry at 25%, so **the difference between these two times cannot be credited to the experiment**.
+
+The longer outage exercised the experimental retry on the full-size file. The receiver asked to resume at 254,214,144 bytes, which the sender rechecked in 3.1 s. The receiver resumed writing after 34.4 s. This trial used a different outage duration, so it demonstrates recovery without establishing a speedup.
+
+In all three interrupted runs the forced break at 75% led to another request for the remaining bytes. The sender rechecked 750,059,520 bytes in 9.1–9.3 s. All four files passed verification. The results show how a brief relay interruption can stall a live connection for much longer than the outage, and how a later reconnect incurs a separate local verification cost.
+
+### Smaller comparison runs
+
+| 32 MiB file | Longest gap between writes | Total time |
+| --- | ---: | ---: |
+| Receiver outage, existing behavior | 94.8 s | 111.5 s |
+| Sender outage, existing behavior | 98.4 s | 113.0 s |
+| Receiver outage, retry after 30 s on one pending worker read | 90.2 s | 109.9 s |
+| Receiver outage, retry after 30 s without a complete chunk | 31.2 s | 39.1 s |
+| Sender outage, retry after 30 s without a complete chunk | 31.2 s | 39.1 s |
+
+The worker sometimes delivered a few kilobytes while the receiver was waiting for a complete 64 KiB chunk. The single-read timer never fired in that test. In the two chunk-based trials a fresh stream resumed from exactly 8 MiB and again at 24 MiB after the forced stream break. Both completed files verified. The current app allows 120 s between complete chunks during a transfer. The 30 s alternatives only apply to the first stream in the test harness.
+
+### Reproduction
+
+Install Playwright Chromium and the Go toolchain required by `transport/go.mod`, then run `npm run build`. Allow several GB of free disk space. Each invocation below generates one 1,000,000,000-byte file. Set `TAILSHARE_LARGE_BYTES=33554432` for a faster 32 MiB test. Use `sender` in place of `receiver` to interrupt the other endpoint, or `read` in place of `chunk` to test the single-read timeout. Set `TAILSHARE_OUTAGE_SECONDS` to an integer from 1 to 120 to vary the interruption.
+
+```sh
+TAILSHARE_LARGE=baseline npm run test:e2e -- tests/e2e/large-file.spec.ts --project=mobile-chrome --output=test-results/large-baseline
+TAILSHARE_LARGE=receiver npm run test:e2e -- tests/e2e/large-file.spec.ts --project=mobile-chrome --output=test-results/large-outage
+TAILSHARE_LARGE=receiver TAILSHARE_EARLY_RETRY=chunk npm run test:e2e -- tests/e2e/large-file.spec.ts --project=mobile-chrome --output=test-results/large-retry
+TAILSHARE_LARGE=receiver TAILSHARE_EARLY_RETRY=chunk TAILSHARE_OUTAGE_SECONDS=30 npm run test:e2e -- tests/e2e/large-file.spec.ts --project=mobile-chrome --output=test-results/large-longer-outage
+```
+
+These are controlled fault injections on one host. The tests do not measure Android's native storage provider, physical radios, Wi-Fi handoff, OS suspension or congestion on a public relay. A 30 s deadline can reset a very slow but usable link, and every resume requires the sender to re-read and hash the already-received portion. Review slow-link behavior before adopting a shorter deadline.

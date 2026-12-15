@@ -127,13 +127,15 @@ After the final use, new connections are refused and copy controls disappear. Al
 
 ## Browser behavior and limits
 
-| Capability | Desktop Chrome / Edge | Firefox / Safari / mobile |
+| Capability | With native file and directory save pickers | Without native save pickers |
 | --- | --- | --- |
 | Pick multiple files | Yes | Yes |
 | Directory browsing | Native directory picker or directory input | Directory input where the OS/browser exposes it |
 | Large individual download | Stream to a user-chosen disk file | Memory-backed download, maximum 256 MiB |
-| Separate-file batch | Choose a destination once; save into a fresh `TailShare-<uuid>` subfolder | Browser downloads; 256 MiB maximum total per batch; multiple-download approval may be required |
+| Separate-file batch | Choose a destination once and save into a fresh `TailShare-<uuid>` subfolder | Browser downloads with a 256 MiB maximum per batch. Multiple-download approval may be required |
 | ZIP | Stream to disk, below 4,000,000,000 bytes including overhead | Below 256 MiB including overhead |
+
+For a **large single file**, TailShare checks for `showSaveFilePicker` on the receiving device. Desktop Chrome and Edge support this, and [Chrome added Android support in version 132](https://developer.chrome.com/blog/new-in-chrome-132). When the picker is available, choose a destination with enough free space and keep both tabs open. If TailShare shows the 256 MB in-memory limit, that browser session cannot receive a 1 GB file. A separate-file batch also needs `showDirectoryPicker` to save directly into a folder.
 
 Limits are applied before downloading where possible and while receiving. Available device memory can be lower than the configured maximum. ZIP is a streaming **stored archive** (no compression), preserving paths and empty folders when available. ZIP64 and compression are not implemented. Directory-input fallbacks omit empty folders. File names that are unsafe on another platform are rejected with a rename instruction. Browser-origin selections allow 10,000 total file/folder entries and 32 path segments; that selection limit also applies when sending from the browser to a CLI. CLI receiving uses paged listings without a total-entry limit.
 
