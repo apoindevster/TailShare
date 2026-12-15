@@ -48,6 +48,7 @@ function rig(
     minutes?: number | null;
     maxUses?: number;
     share?: LocalShare;
+    legacy?: boolean;
   } = {},
 ) {
   let incoming: ((conn: Connection) => void) | undefined;
@@ -61,7 +62,7 @@ function rig(
       _frame: Uint8Array,
       _connection: number,
       _conn: Connection,
-    ) => {},
+    ): Promise<Uint8Array | void> => {},
   };
   const transport: Transport = {
     async listen(accept) {
@@ -82,17 +83,24 @@ function rig(
       incoming({
         ...server,
         async write(frame) {
-          await network.beforeWrite(frame, id, server);
-          await server.write(frame);
+          const remainder = await network.beforeWrite(frame, id, server);
+          await server.write(remainder ?? frame);
         },
       });
       return {
         ...receiver,
         async write(frame: Uint8Array) {
-          if (frame[0] === 1)
-            requests.push(
-              JSON.parse(new TextDecoder().decode(frame.subarray(5))),
+          if (frame[0] === 1) {
+            const message = JSON.parse(
+              new TextDecoder().decode(frame.subarray(5)),
             );
+            if (message.type === "hello" && options.legacy) {
+              delete message.resume;
+              delete message.expiryUpdates;
+              return new Wire(receiver).sendJSON(message);
+            }
+            requests.push(message);
+          }
           await receiver.write(frame);
         },
       };
@@ -541,29 +549,43 @@ describe("recovery race and validation regressions", () => {
     expect(client.manifest).toBeUndefined();
   });
 
-  it("replaces a stalled sender stream after the read deadline", async () => {
+  it("replaces a stalled stream at 30 seconds even when the sender extends the share", async () => {
     vi.useFakeTimers();
-    const r = rig();
+    const r = rig({ minutes: 1 });
     let release!: () => void;
     const stalled = new Promise<void>((resolve) => {
       release = resolve;
     });
-    let writes = 0;
-    r.network.beforeWrite = async (frame, connection) => {
-      if (connection === 1 && frame[0] === 2 && ++writes === 2) await stalled;
-    };
     try {
       const { manifest } = await r.start();
+      // Pause the source read so the real expiry update can cross the wire.
+      const source = r.share.files.get(manifest.entries[0].id)!;
+      const first = source.slice(0, CHUNK);
+      const second = source.slice(CHUNK, 2 * CHUNK);
+      const read = second.arrayBuffer.bind(second);
+      vi.spyOn(second, "arrayBuffer").mockImplementationOnce(async () => {
+        await stalled;
+        return read();
+      });
+      vi.spyOn(source, "slice")
+        .mockReturnValueOnce(first)
+        .mockReturnValueOnce(second);
       const out = capture();
       const progress: Progress[] = [];
       const task = r.client.receive(manifest.entries[0], out, (p) =>
         progress.push(p),
       );
       const result = task.catch((error) => error);
-      await vi.waitFor(() => expect(progress.at(-1)?.bytes).toBe(CHUNK));
-      await vi.advanceTimersByTimeAsync(120_001);
+      await vi.advanceTimersByTimeAsync(29_000);
+      const extended = r.host.extend(1);
+      await vi.advanceTimersByTimeAsync(999);
+      expect(r.client.manifest?.expiresAt).toBe(extended);
+      expect(progress.at(-1)?.bytes).toBe(CHUNK);
+      expect(progress.at(-1)?.recovery).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
       expect(progress.at(-1)?.recovery).toBeDefined();
-      expect(await settled(result)).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await result).toBeUndefined();
       expect(Buffer.concat(out.chunks)).toEqual(Buffer.from(body));
       expect(r.events.filter((e) => e.type === "uses")).toHaveLength(1);
       expect(
@@ -574,6 +596,169 @@ describe("recovery race and validation regressions", () => {
       r.stop();
     }
   });
+
+  it.each([
+    { bytes: 8192, at: 29_000, retry: 35_000 },
+    { bytes: 8191, at: 29_000, retry: 30_000 },
+    { bytes: 1, at: 29_000, retry: 30_000, stale: 8192 },
+    { bytes: 8192, at: 24_000, retry: 30_000 },
+  ])(
+    "checks the rate and freshness of a torn chunk ($bytes bytes at $at ms)",
+    async ({ bytes, at, retry, stale = 0 }) => {
+      vi.useFakeTimers();
+      const r = rig();
+      let writes = 0;
+      r.network.beforeWrite = async (frame, id, conn) => {
+        if (id !== 1 || frame[0] !== 2 || ++writes !== 2) return;
+        // A fresh trickle cannot make earlier bytes count outside the window.
+        const prefix = stale ? 5 + stale : 0;
+        if (prefix) await conn.write(frame.subarray(0, prefix));
+        await new Promise((resolve) => setTimeout(resolve, at));
+        const end = 5 + stale + bytes;
+        await conn.write(frame.subarray(prefix, end));
+        await new Promise((resolve) => setTimeout(resolve, 60_000));
+        return frame.subarray(end);
+      };
+      try {
+        const { manifest } = await r.start();
+        const out = capture();
+        const progress: Progress[] = [];
+        const task = r.client.receive(manifest.entries[0], out, (p) =>
+          progress.push(p),
+        );
+        await vi.advanceTimersByTimeAsync(retry - 1);
+        expect(progress.at(-1)?.recovery).toBeUndefined();
+        expect(out.chunks).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(progress.at(-1)).toMatchObject({
+          bytes: CHUNK,
+          recovery: { attempt: 1 },
+        });
+        await vi.advanceTimersByTimeAsync(1000);
+        await task;
+        expect(
+          r.requests.filter((q) => q.type === "get").map((q) => q.offset),
+        ).toEqual([0, CHUNK]);
+        expect(Buffer.concat(out.chunks)).toEqual(Buffer.from(body));
+      } finally {
+        r.stop();
+      }
+    },
+  );
+
+  it.each([true, false])(
+    "waits for advancing fragments up to 120 seconds (finishes in time: %s)",
+    async (finishes) => {
+      vi.useFakeTimers();
+      const r = rig();
+      let writes = 0;
+      r.network.beforeWrite = async (frame, id, conn) => {
+        if (id !== 1 || frame[0] !== 2 || ++writes !== 2) return;
+        // 3 KiB every five seconds, enough to defer every early check.
+        await new Promise((resolve) => setTimeout(resolve, 14_000));
+        let offset = 0;
+        for (let i = 0; i < 21; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 5000));
+          await conn.write(frame.subarray(offset, offset + 3072));
+          offset += 3072;
+        }
+        if (!finishes)
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+        return frame.subarray(offset);
+      };
+      try {
+        const { manifest } = await r.start();
+        const out = capture();
+        const progress: Progress[] = [];
+        const task = r.client.receive(manifest.entries[0], out, (p) =>
+          progress.push(p),
+        );
+        await vi.advanceTimersByTimeAsync(119_999);
+        expect(progress.some((p) => p.recovery)).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(Boolean(progress.at(-1)?.recovery)).toBe(!finishes);
+        await vi.advanceTimersByTimeAsync(1000);
+        await task;
+        expect(r.transport.dial).toHaveBeenCalledTimes(finishes ? 1 : 2);
+        expect(Buffer.concat(out.chunks)).toEqual(Buffer.from(body));
+      } finally {
+        r.stop();
+      }
+    },
+  );
+
+  it("allows one early retry per offset and re-arms after a successful write", async () => {
+    vi.useFakeTimers();
+    const r = rig();
+    let writes = 0;
+    r.network.beforeWrite = async (frame, id) => {
+      if (frame[0] !== 2) return;
+      if (id === 1 || (id === 2 && ++writes <= 2))
+        await new Promise((resolve) =>
+          setTimeout(resolve, id === 2 && writes === 1 ? 40_000 : 60_000),
+        );
+    };
+    try {
+      const { manifest } = await r.start();
+      const out = capture();
+      const task = r.client.receive(manifest.entries[0], out);
+      // Initial stall at zero, one-second backoff, then 40 s to save a chunk.
+      await vi.advanceTimersByTimeAsync(71_001);
+      expect(r.transport.dial).toHaveBeenCalledTimes(2);
+      expect(out.chunks).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(32_000);
+      expect(
+        r.requests.filter((q) => q.type === "get").map((q) => q.offset),
+      ).toEqual([0, 0, CHUNK]);
+      await task;
+      expect(Buffer.concat(out.chunks)).toEqual(Buffer.from(body));
+      expect(out.close).toHaveBeenCalledTimes(1);
+    } finally {
+      r.stop();
+    }
+  });
+
+  it.each(["legacy data", "prefix check", "end"])(
+    "preserves the longer deadline for %s",
+    async (stage) => {
+      vi.useFakeTimers();
+      const r = rig({ legacy: stage === "legacy data" });
+      let writes = 0;
+      r.network.beforeWrite = async (frame, id, conn) => {
+        const type =
+          frame[0] === 1
+            ? JSON.parse(new TextDecoder().decode(frame.subarray(5))).type
+            : "data";
+        if (
+          stage === "prefix check" &&
+          id === 1 &&
+          type === "data" &&
+          ++writes === 2
+        )
+          conn.close();
+        if (
+          (stage === "legacy data" && type === "data" && ++writes === 1) ||
+          (stage === "prefix check" && id === 2 && type === "start") ||
+          (stage === "end" && type === "end")
+        )
+          await new Promise((resolve) => setTimeout(resolve, 45_000));
+      };
+      try {
+        const { manifest } = await r.start();
+        const out = capture();
+        const task = r.client.receive(manifest.entries[0], out);
+        await vi.advanceTimersByTimeAsync(47_000);
+        await task;
+        expect(r.transport.dial).toHaveBeenCalledTimes(
+          stage === "prefix check" ? 2 : 1,
+        );
+        expect(Buffer.concat(out.chunks).equals(body)).toBe(true);
+        expect(out.close).toHaveBeenCalledTimes(1);
+      } finally {
+        r.stop();
+      }
+    },
+  );
 
   it("rejects changed metadata on a fresh stream before resuming output", async () => {
     vi.useFakeTimers();

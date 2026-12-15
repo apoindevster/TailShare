@@ -757,18 +757,41 @@ export class ShareClient {
     let reconnect = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let idleUntil = 0;
+    let checkAt = 0;
+    let earlyRetryOffset = -1;
     let saving = false;
     const arm = () => {
       clearTimeout(timer);
-      if (saving) return;
       const wire = this.wire;
+      if (saving || !wire) return;
       timer = setTimeout(
-        () => wire?.close(),
-        Math.max(0, Math.min(idleUntil - Date.now(), this.timeLeft)),
+        () => {
+          const now = performance.now();
+          if (checkAt < idleUntil && now < idleUntil && this.timeLeft > 0) {
+            if (wire.chunkAdvancing(now)) {
+              checkAt = Math.min(now + 5000, idleUntil);
+              arm();
+              return;
+            }
+            // Give the replacement stream the full deadline at this offset.
+            // A slow link must not keep losing the same partial chunk.
+            earlyRetryOffset = bytes;
+          }
+          wire.close();
+        },
+        Math.max(
+          0,
+          Math.ceil(Math.min(checkAt - performance.now(), this.timeLeft)),
+        ),
       );
     };
-    const touch = (milliseconds = 120_000) => {
-      idleUntil = Date.now() + milliseconds;
+    const touch = (phase: "request" | "data" | "control" = "control") => {
+      const now = performance.now();
+      idleUntil = now + (phase === "request" ? 15_000 : 120_000);
+      checkAt =
+        phase === "data" && this.resumeToken && bytes !== earlyRetryOffset
+          ? now + 30_000
+          : idleUntil;
       arm();
     };
     this.retime = arm;
@@ -811,7 +834,7 @@ export class ShareClient {
           ensureLive();
           const wire = this.wire!;
           const reader = this.inbox ?? wire;
-          touch(15_000);
+          touch("request");
           await wire.sendJSON({
             type: "get",
             id: entry.id,
@@ -847,8 +870,8 @@ export class ShareClient {
               "File metadata or resume offset changed. Download discarded.",
             );
           report();
-          touch();
           while (bytes < entry.size) {
+            touch("data");
             const frame = await reader.read(4096);
             ensureLive();
             if (frame.type === 1) controlMessage(frame);
@@ -867,8 +890,8 @@ export class ShareClient {
             hash.update(frame.data);
             bytes += frame.data.length;
             report();
-            touch();
           }
+          touch();
           const end = await reader.json(4096);
           if (
             end.type !== "end" ||

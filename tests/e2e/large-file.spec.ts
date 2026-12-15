@@ -40,8 +40,7 @@ type DiskStats = {
   maxWriteMs: number;
   maxGapMs: number;
   gaps: { after: number; ms: number }[];
-  earlyRetries: number;
-  deferred: boolean;
+  stalls: number[];
   pacedBytes: number;
   transportBytes: number;
   longestReadMs: number;
@@ -70,23 +69,14 @@ async function installWriter(
   options: {
     size: number;
     faults: boolean;
-    earlyRetry: "read" | "chunk" | "adaptive" | undefined;
+    stall: boolean;
     severStream: boolean;
     slowBps: number;
     faultPercent: number;
-    minimumKiB: number;
   },
 ) {
   await page.evaluate(
-    ({
-      size,
-      faults,
-      earlyRetry,
-      severStream,
-      slowBps,
-      faultPercent,
-      minimumKiB,
-    }) => {
+    ({ size, faults, stall, severStream, slowBps, faultPercent }) => {
       const stats: DiskStats = (window.diskStats = {
         saved: 0,
         writes: 0,
@@ -95,8 +85,7 @@ async function installWriter(
         lastWrite: 0,
         maxGapMs: 0,
         gaps: [],
-        earlyRetries: 0,
-        deferred: false,
+        stalls: [],
         pacedBytes: 0,
         transportBytes: 0,
         longestReadMs: 0,
@@ -151,9 +140,6 @@ async function installWriter(
         stats.pacedBytes += n;
         return data.subarray(0, n);
       }
-      // Recent fragments in this incomplete chunk. Bounded to one sample
-      // per second and cleared on each successful destination write.
-      const recent: { at: number; bytes: number }[] = [];
       window.tailshareIO = async (op, id, bytes) => {
         if (op === "close") remainders.delete(id);
         if (op === "write" && bytes?.[0] === 1) {
@@ -170,72 +156,23 @@ async function installWriter(
             });
           }
         }
-        // Compare waiting for a single worker read with waiting for a full
-        // 64 KiB chunk, on the initial download only.
-        // Leave the production app's retry path and verification unchanged.
-        let deadline: ReturnType<typeof setTimeout> | undefined;
         const since = performance.now();
-        const operation =
-          slowBps && op === "read" ? pacedRead(id) : io(op, id, bytes);
-        const probe =
-          earlyRetry && op === "read" && !stats.dials.length && stats.saved > 0;
-        let result;
-        try {
-          result = probe
-            ? await Promise.race([
-                operation,
-                new Promise<never>((_, reject) => {
-                  const check = () => {
-                    const now = performance.now();
-                    const age = now - (earlyRetry === "read" ? since : last);
-                    const left = 30_000 - age;
-                    if (left > 0) {
-                      deadline = setTimeout(check, left);
-                      return;
-                    }
-                    // Keep waiting for a slow but advancing chunk. The app's
-                    // normal 120 s deadline still limits the total wait.
-                    if (earlyRetry === "adaptive") {
-                      const delivered = recent.reduce(
-                        (n, s) => n + (now - s.at <= 15_000 ? s.bytes : 0),
-                        0,
-                      );
-                      if (
-                        delivered >= minimumKiB * 1024 &&
-                        now - recent.at(-1)!.at <= 5000
-                      ) {
-                        stats.deferred = true;
-                        deadline = setTimeout(check, 5000);
-                        return;
-                      }
-                    }
-                    stats.earlyRetries++;
-                    reject(
-                      new DOMException("Experiment: silent read", "AbortError"),
-                    );
-                  };
-                  check();
-                }),
-              ])
-            : await operation;
-        } finally {
-          if (deadline !== undefined) clearTimeout(deadline);
+        const result = await (slowBps && op === "read"
+          ? pacedRead(id)
+          : io(op, id, bytes));
+        // Withhold one read on each of two successive streams. The app must
+        // replace each silent stream on its own before the read returns.
+        if (
+          stall &&
+          op === "read" &&
+          id === dataConnection &&
+          stats.stalls.length < 2 &&
+          stats.saved >= size * (stats.stalls.length ? 0.75 : 0.25)
+        ) {
+          stats.stalls.push(Math.round(performance.now() - started));
+          await new Promise((resolve) => setTimeout(resolve, 60_000));
         }
         if (op === "read" && result && started) {
-          if (earlyRetry === "adaptive" && !stats.dials.length) {
-            const now = performance.now();
-            const previous = recent.at(-1);
-            if (
-              previous &&
-              Math.floor(now / 1000) === Math.floor(previous.at / 1000)
-            ) {
-              previous.at = now;
-              previous.bytes += result.length;
-            } else {
-              recent.push({ at: now, bytes: result.length });
-              if (recent.length > 16) recent.shift();
-            }
-          }
           stats.longestReadMs = Math.max(
             stats.longestReadMs,
             Math.round(performance.now() - since),
@@ -279,7 +216,6 @@ async function installWriter(
                 }
                 stats.writes++;
                 stats.saved += bytes.length;
-                recent.length = 0;
                 last = now;
                 stats.lastWrite = Math.round(now - started);
                 if (stats.saved >= (size * (stats.milestones.length + 1)) / 10)
@@ -344,7 +280,7 @@ test("large single file streams to disk over Tailcat with optional interruptions
   const mode = process.env.TAILSHARE_LARGE;
   test.skip(
     info.project.name !== "mobile-chrome" ||
-      !["baseline", "receiver", "sender", "slow"].includes(mode ?? ""),
+      !["baseline", "receiver", "sender", "slow", "stall"].includes(mode ?? ""),
     "Opt-in loopback test with a desktop sender and mobile receiver.",
   );
   test.setTimeout(30 * 60_000);
@@ -352,7 +288,8 @@ test("large single file streams to disk over Tailcat with optional interruptions
   expect(
     Number.isSafeInteger(size) && size >= block && size <= 1_000_000_000,
   ).toBe(true);
-  const faults = mode !== "baseline";
+  const stall = mode === "stall";
+  const faults = mode !== "baseline" && !stall;
   const slowBps =
     mode === "slow" ? Number(process.env.TAILSHARE_SLOW_BPS ?? 1536) : 0;
   if (mode === "slow")
@@ -373,19 +310,12 @@ test("large single file streams to disk over Tailcat with optional interruptions
       outageSeconds >= 1 &&
       outageSeconds <= 120,
   ).toBe(true);
-  const earlyRetry = process.env.TAILSHARE_EARLY_RETRY;
-  const minimumKiB = Number(process.env.TAILSHARE_MIN_PROGRESS_KIB ?? 10);
-  expect(
-    Number.isInteger(minimumKiB) && minimumKiB > 0 && minimumKiB <= 64,
-  ).toBe(true);
   if (
-    earlyRetry !== undefined &&
-    earlyRetry !== "read" &&
-    earlyRetry !== "chunk" &&
-    earlyRetry !== "adaptive"
+    process.env.TAILSHARE_EARLY_RETRY ||
+    process.env.TAILSHARE_MIN_PROGRESS_KIB
   )
     throw new Error(
-      "Choose read, chunk or adaptive for TAILSHARE_EARLY_RETRY.",
+      "The app now handles adaptive recovery. Remove the experimental retry overrides.",
     );
   const file = info.outputPath("fixture.bin");
   const relay = spawn(
@@ -470,11 +400,10 @@ test("large single file streams to disk over Tailcat with optional interruptions
     await installWriter(receiver, {
       size,
       faults,
-      earlyRetry,
+      stall,
       severStream,
       slowBps,
       faultPercent,
-      minimumKiB,
     });
     await sender.getByLabel("Link & key expiry").selectOption("uses");
     await sender
@@ -504,7 +433,6 @@ test("large single file streams to disk over Tailcat with optional interruptions
         lastWrite,
         requests,
         dials,
-        earlyRetries,
         transportBytes,
         longestReadMs,
       } = await receiver.evaluate(() => window.diskStats);
@@ -514,7 +442,6 @@ test("large single file streams to disk over Tailcat with optional interruptions
           saved,
           lastWrite,
           requests: requests.length,
-          earlyRetries,
           transportBytes,
           longestReadMs,
           dials: dials.length,
@@ -539,8 +466,7 @@ test("large single file streams to disk over Tailcat with optional interruptions
       severStream,
       outageSeconds: faults && !slowBps ? outageSeconds : 0,
       slowBps,
-      minimumKiB: earlyRetry === "adaptive" ? minimumKiB : undefined,
-      earlyRetry: earlyRetry ?? "off",
+      earlyRetry: "integrated",
       seconds,
       ...stats,
       checks,
@@ -555,8 +481,13 @@ test("large single file streams to disk over Tailcat with optional interruptions
     expect(stats.requests[0].offset).toBe(0);
     for (const { offset, saved } of stats.requests) expect(offset).toBe(saved);
     if (faults) {
-      if (slowBps) expect(stats.pacedBytes).toBeGreaterThanOrEqual(65536);
-      else expect(interrupted).toBeGreaterThan(0);
+      if (slowBps) {
+        expect(stats.pacedBytes).toBeGreaterThanOrEqual(65536);
+        for (const retry of stats.requests.slice(1))
+          expect(retry.offset).toBeGreaterThanOrEqual(
+            stats.outageAt + 2 * 65536,
+          );
+      } else expect(interrupted).toBeGreaterThan(0);
       if (size >= stats.outageAt + 8 * 1024 * 1024)
         expect(stats.nextEightMiBMs).toBeGreaterThan(0);
     }
@@ -566,13 +497,17 @@ test("large single file streams to disk over Tailcat with optional interruptions
         true,
       );
     }
-    if (!faults) expect(stats.dials).toHaveLength(0);
-    if (stats.earlyRetries) {
-      expect(stats.earlyRetries).toBe(1);
-      expect(stats.requests.length).toBeGreaterThan(1);
-      expect(stats.requests[1].offset).toBeGreaterThanOrEqual(stats.outageAt);
-      expect(stats.requests[1].offset).toBeLessThan(stats.severedAt || size);
-    }
+    if (stall) {
+      expect(stats.stalls).toHaveLength(2);
+      expect(stats.dials).toHaveLength(2);
+      expect(stats.requests).toHaveLength(3);
+      for (const [i, time] of stats.stalls.entries()) {
+        const delay = stats.dials[i].ms - time;
+        expect(delay).toBeGreaterThanOrEqual(29_000);
+        expect(delay).toBeLessThan(45_000);
+        expect(checks[i].offset).toBe(stats.requests[i + 1].offset);
+      }
+    } else if (!faults) expect(stats.dials).toHaveLength(0);
     await expect(sender.getByText("1 / 1", { exact: true })).toBeVisible();
     await expect(
       receiver.getByText("File verified.", { exact: false }),

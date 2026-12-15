@@ -38,6 +38,9 @@ export function controlMessage(frame: {
 export class Wire {
   private pending: Uint8Array = new Uint8Array();
   private offset = 0;
+  // Only count payload bytes in the unfinished data frame. Control messages
+  // and buffered bytes from the previous chunk cannot keep a stalled read alive.
+  private partial: { at: number; bytes: number }[] = [];
   private cancellation = new AbortController();
   private writes: Promise<void> = Promise.resolve();
   constructor(readonly conn: Connection) {}
@@ -55,7 +58,28 @@ export class Wire {
         .finally(() => signal.removeEventListener("abort", cancelled));
     });
   }
-  private async exact(size: number): Promise<Uint8Array> {
+  private recordFragment(bytes: number) {
+    const at = performance.now();
+    const last = this.partial.at(-1);
+    if (last && Math.floor(at / 1000) === Math.floor(last.at / 1000)) {
+      last.at = at;
+      last.bytes += bytes;
+    } else {
+      this.partial.push({ at, bytes });
+      // At most 16 one-second buckets intersect the rolling 15-second window.
+      if (this.partial.length > 16) this.partial.shift();
+    }
+  }
+  chunkAdvancing(now: number) {
+    const last = this.partial.at(-1);
+    if (!last || now - last.at > 5000) return false;
+    let bytes = 0;
+    for (const sample of this.partial)
+      if (now - sample.at <= 15_000) bytes += sample.bytes;
+    // A full chunk needs this pace to arrive within the two-minute deadline.
+    return bytes >= CHUNK / 8;
+  }
+  private async exact(size: number, data = false): Promise<Uint8Array> {
     const result = new Uint8Array(size);
     let written = 0;
     while (written < size) {
@@ -76,7 +100,9 @@ export class Wire {
       );
       written += count;
       this.offset += count;
+      if (data && written < size) this.recordFragment(count);
     }
+    if (data) this.partial.length = 0;
     return result;
   }
   async read(
@@ -91,7 +117,7 @@ export class Wire {
       size > (type === 1 ? jsonLimit : CHUNK)
     )
       throw new Error("Invalid or oversized protocol frame.");
-    return { type, data: await this.exact(size) };
+    return { type, data: await this.exact(size, type === 2) };
   }
   async json(limit = MAX_JSON): Promise<Record<string, unknown>> {
     return controlMessage(await this.read(limit));

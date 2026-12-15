@@ -166,7 +166,7 @@ A third live session downloaded and verified one 16 MiB file in 15.92 s (1.01 Mi
 
 ### Additional observations
 
-An initial set of live runs inherited the Android profile on **both** peers. Of eight solo 4 MiB attempts, seven completed in 2.13–12.22 s. One showed 2.8 MB of 4 MB when the original test stopped at 120 s **total elapsed time**. The application waits for 120 s **without progress** during the data phase before attempting recovery. This observation cannot establish whether recovery would have succeeded. The test now allows 240 s per download and samples progress at both ends every 10 s. A follow-up 16 MiB transfer in this initial configuration took 24.25 s without reconnecting.
+An initial set of live runs inherited the Android profile on **both** peers. Of eight solo 4 MiB attempts, seven completed in 2.13–12.22 s. One showed 2.8 MB of 4 MB when the original test stopped at 120 s **total elapsed time**. The build used for that trial waited for 120 s **without progress** during the data phase before attempting recovery. This observation cannot establish whether recovery would have succeeded. The test now allows 240 s per download and samples progress at both ends every 10 s. A follow-up 16 MiB transfer in this initial configuration took 24.25 s without reconnecting.
 
 With both tabs in one context and a local byte stream in place of the worker and network transport, three 4 MiB transfers took 0.132–0.139 s. This retains framing, hashing, rendering and the browser save path. It cannot distinguish delays in the worker, Go/WASM, relay or network. In an initial fast local batch, Playwright observed only six of sixteen separate downloads even though the receiver reported verification. The cause is unresolved. The control now uses ZIPs for batches and the live test checks all sixteen downloads individually.
 
@@ -226,20 +226,9 @@ In all three interrupted runs the forced break at 75% led to another request for
 | Receiver outage, retry after 30 s without a complete chunk | 31.2 s | 39.1 s |
 | Sender outage, retry after 30 s without a complete chunk | 31.2 s | 39.1 s |
 
-The worker sometimes delivered a few kilobytes while the receiver was waiting for a complete 64 KiB chunk. The single-read timer never fired in that test. In the two chunk-based trials a fresh stream resumed from exactly 8 MiB and again at 24 MiB after the forced stream break. Both completed files verified. The current app allows 120 s between complete chunks during a transfer. The 30 s alternatives only apply to the first stream in the test harness.
+The worker sometimes delivered a few kilobytes while the receiver was waiting for a complete 64 KiB chunk. The single-read timer never fired in that test. In the two chunk-based trials a fresh stream resumed from exactly 8 MiB and again at 24 MiB after the forced stream break. Both completed files verified. The baseline build allowed 120 s between complete chunks. The test harness applied the 30 s alternatives only to the first stream.
 
-### Reproduction
-
-Install Playwright Chromium and the Go toolchain required by `transport/go.mod`, then run `npm run build`. Allow several GB of free disk space. Each invocation below generates one 1,000,000,000-byte file. Set `TAILSHARE_LARGE_BYTES=33554432` for a faster 32 MiB test. Use `sender` in place of `receiver` to interrupt the other endpoint, or `read` in place of `chunk` to test the single-read timeout. Set `TAILSHARE_OUTAGE_SECONDS` to an integer from 1 to 120 to vary the interruption.
-
-```sh
-TAILSHARE_LARGE=baseline npm run test:e2e -- tests/e2e/large-file.spec.ts --project=mobile-chrome --output=test-results/large-baseline
-TAILSHARE_LARGE=receiver npm run test:e2e -- tests/e2e/large-file.spec.ts --project=mobile-chrome --output=test-results/large-outage
-TAILSHARE_LARGE=receiver TAILSHARE_EARLY_RETRY=chunk npm run test:e2e -- tests/e2e/large-file.spec.ts --project=mobile-chrome --output=test-results/large-retry
-TAILSHARE_LARGE=receiver TAILSHARE_EARLY_RETRY=chunk TAILSHARE_OUTAGE_SECONDS=30 npm run test:e2e -- tests/e2e/large-file.spec.ts --project=mobile-chrome --output=test-results/large-longer-outage
-```
-
-These are controlled fault injections on one host. The tests do not measure Android's native storage provider, physical radios, Wi-Fi handoff, OS suspension or congestion on a public relay. A 30 s deadline can reset a very slow but usable link, and every resume requires the sender to re-read and hash the already-received portion. Review slow-link behavior before adopting a shorter deadline.
+These historical measurements used the test harness available at `25b6f9c`. For the current build, see [Integrated adaptive recovery](#integrated-adaptive-recovery) below.
 
 ## Adaptive recovery experiment (2026-12-14)
 
@@ -249,10 +238,10 @@ Each run started with a new share, two fresh Chromium profiles and a private loo
 
 ### Policies under test
 
-- **Current** leaves the app's two-minute deadline between complete chunks intact.
+- **Current** refers to the baseline at the time of the experiment, with a two-minute deadline between complete chunks.
 - **Fixed** triggers a reconnect after 30 seconds without a complete 64 KiB chunk while awaiting data.
 - **Adaptive** starts with that same 30-second deadline. It defers the retry if at least 10 KiB arrived in approximately the last 15 seconds and a fragment arrived within five seconds. The second variant lowers the threshold to 8 KiB, the amount needed every 15 seconds to deliver a 64 KiB chunk in 120 seconds. Fragment counts use one-second buckets.
-- Each experimental rule acts only on the first stream. Normal application timeouts, retry delays, resume credentials, expiry and verification still apply. No experimental policy is enabled in the app.
+- Each experimental rule acts only on the first stream. Normal application timeouts, retry delays, resume credentials, expiry and verification still apply. These measurements preceded integration into the receiver.
 
 ### Repeated 32 MiB trials
 
@@ -287,18 +276,47 @@ Seven 16 MiB trials paced receiver reads in fragments of up to 1 KiB while the w
 - At 1,536 bytes/s the fixed timer caused an unnecessary reconnect. Total time was 121.2 s, compared with 89.2 s for current behavior and 88.1–88.3 s for the adaptive variants. Both adaptive rules deferred the early retry.
 - At 640 bytes/s the 10 KiB threshold interrupted a progressing chunk. The 8 KiB threshold deferred and let that chunk finish. Both the current and 8 KiB trials later had a normal reconnect after leaving the paced section. The 10 KiB run had substantially fewer bytes subject to pacing. These three runs are useful for observing retry decisions but unsuitable for comparing completion times.
 
-The 8 KiB guard warrants further device testing. It was the only experimental setting tested at both rates that avoided early retries at both. Only the 10 KiB adaptive setting was tested at 1 GB. Neither setting has been evaluated on a physical Android phone, over public-relay congestion, or across repeated stalls within the same file.
+The 8 KiB guard was the only experimental setting that avoided early retries at both rates. The original test-only policy comparisons, including the `TAILSHARE_EARLY_RETRY` and `TAILSHARE_MIN_PROGRESS_KIB` overrides, can be reproduced using the instructions and code at `25b6f9c`.
 
-### Repeating the comparison
+## Integrated adaptive recovery
 
-Use the same build prerequisites as the large-file test above. The dedicated Playwright configuration lets each run use its own local test relay without a separate Vite server. The following Bash example repeats one group of trials. Set a different output directory for each group to keep earlier measurements.
+The receiver now uses the 8 KiB guard on resumable browser downloads. The large-file test leaves reconnect decisions to the built app. It can interrupt a relay connection, pace reads from the worker, or hold a read for 60 seconds on each of two successive streams. The last case checks that the receiver dials again in 29–45 seconds each time, including its retry delay. The test also checks the saved offset, prefix verification, full file contents on disk and the one-use limit.
+
+### Local results
+
+The desktop Chromium sender and Pixel 7 Chromium profile used the loopback relay described above. All 11 transfers passed independent file verification. Three of these checks repeated the late receiver outage, two silent reads and slowest paced delivery after rebuilding the WASM binary. The time to save the next 8 MiB starts at the relay interruption and includes the outage and any prefix check.
+
+| Test | Result |
+| --- | --- |
+| 1 GB, 30 s receiver outage at 80%, twice | Next 8 MiB in 42.3 and 43.0 s, including 9.9–10.6 s to recheck 804,192,256 bytes. Finished in 179.6 and 180.3 s. |
+| 32 MiB, 30 s sender outage at 25% | Next 8 MiB in 35.5 s. Finished in 40.3 s. |
+| 32 MiB, two silent reads at 25% and 75%, three times | The first redial began after 31 s and the second after 32 s in each run. All three finished in about 69 s. |
+| 16 MiB, paced at 1,536 bytes/s, twice | No reconnect in either run. The longest gap between writes was 42.6 s. |
+| 16 MiB, paced at 640 bytes/s, twice | The longest gaps between writes were 102.2 and 102.4 s. In both runs the receiver kept the connection through the paced section and reconnected later at 9 MiB. |
+| 32 MiB, healthy connection | No reconnect. Finished in 6.2 s. |
+
+The earlier baseline took 134.7 s to save the next 8 MiB after the same late 1 GB outage. That baseline is a single trial. Relay buffering and host load vary. These tests do not measure physical Android storage, radio handoffs, screen lock, OS suspension or congestion on public relays.
+
+The unit tests use a simulated clock to check the 30-second trigger, fragment freshness and byte threshold, five-second rechecks, the two-minute ceiling and the limit of one early retry per saved offset. They also cover legacy senders, prefix rechecks, final verification, failed writes, share expiry and cancellation.
+
+### Repeating the integrated tests
+
+Install Playwright Chromium and the Go toolchain required by `transport/go.mod`, then run `npm run build`. Allow several GB of free disk space for the large fixture and its copy. Each run starts its own private relay and serves `dist/` on loopback.
 
 ```sh
-TAILSHARE_SINGLE_FAULT=1 TAILSHARE_LARGE=receiver TAILSHARE_LARGE_BYTES=33554432 \
-  TAILSHARE_OUTAGE_SECONDS=8 TAILSHARE_EARLY_RETRY=adaptive \
+TAILSHARE_LARGE=receiver TAILSHARE_SINGLE_FAULT=1 TAILSHARE_FAULT_PERCENT=80 \
+  TAILSHARE_OUTAGE_SECONDS=30 node_modules/.bin/playwright test \
+  --config=playwright.recovery.config.ts --output=test-results/late-outage
+
+TAILSHARE_LARGE=stall TAILSHARE_LARGE_BYTES=33554432 \
   node_modules/.bin/playwright test --config=playwright.recovery.config.ts \
-  --repeat-each=4 --output=test-results/recovery-example
-node scripts/recovery-results.mjs test-results/recovery-example
+  --output=test-results/repeated-stalls
+
+TAILSHARE_LARGE=slow TAILSHARE_LARGE_BYTES=16777216 TAILSHARE_SLOW_BPS=640 \
+  node_modules/.bin/playwright test --config=playwright.recovery.config.ts \
+  --output=test-results/slow-link
+
+node scripts/recovery-results.mjs test-results/late-outage test-results/slow-link
 ```
 
-Omit `TAILSHARE_EARLY_RETRY` for current behavior, use `chunk` for the fixed timer or add `TAILSHARE_MIN_PROGRESS_KIB=8` for the lower adaptive threshold. Use `TAILSHARE_LARGE=sender` to interrupt the sender and `baseline` to keep the connection healthy. For the large runs use 1,000,000,000 bytes, `TAILSHARE_FAULT_PERCENT=25` or `80`, and an 8- or 30-second receiver outage. For slow delivery use `TAILSHARE_LARGE=slow`, 16,777,216 bytes and `TAILSHARE_SLOW_BPS=1536` or `640`. The CSV exporter accepts several completed run directories as arguments.
+The default file size is 1,000,000,000 bytes. Set `TAILSHARE_LARGE=sender` to interrupt the sending endpoint or `baseline` for a healthy connection. Relay outages default to eight seconds at 25%. Omit `TAILSHARE_SINGLE_FAULT` to add a forced stream break at 75% to a relay outage. Use separate output directories to retain earlier measurements. The CSV exporter accepts verified single-fault and baseline runs. It leaves experimental retry counters blank for integrated runs. For the two-stall test, compare the `stalls` and `dials` timestamps in `large-file.json`.

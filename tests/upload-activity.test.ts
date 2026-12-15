@@ -179,7 +179,15 @@ describe("sender transfer events", () => {
           client.close();
         } else if (reason === "disconnect") client.close();
         else {
-          await vi.advanceTimersByTimeAsync(60_000);
+          // The receiver replaces the silent stream before the share expires.
+          // The replacement must get its own terminal event at expiry.
+          await vi.advanceTimersByTimeAsync(31_001);
+          expect(events.map((event) => event.state)).toEqual([
+            "sending",
+            "interrupted",
+            "sending",
+          ]);
+          await vi.advanceTimersByTimeAsync(28_999);
           expect(events.at(-1)?.state).toBe("interrupted");
           await vi.advanceTimersByTimeAsync(EXPIRY_REFRESH_GRACE);
         }
@@ -187,7 +195,14 @@ describe("sender transfer events", () => {
         expect(await download).toBeInstanceOf(Error);
         // Let the host's failed write unwind after the client closes its sink.
         for (let i = 0; i < 20; i++) await Promise.resolve();
-        expect(events.filter((e) => e.state === "interrupted")).toHaveLength(1);
+        const started = events
+          .filter((e) => e.state === "sending")
+          .map((e) => e.id);
+        expect(new Set(started).size).toBe(reason === "expiry" ? 2 : 1);
+        expect(
+          events.filter((e) => e.state === "interrupted").map((e) => e.id),
+        ).toEqual(started);
+        expect(events.every((e) => e.recipient === 1)).toBe(true);
         expect(events.at(-1)).toMatchObject({ bytes: 0, state: "interrupted" });
         expect(events.some((e) => e.state === "sent")).toBe(false);
       } finally {

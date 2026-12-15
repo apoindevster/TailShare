@@ -19,7 +19,9 @@ for (const dir of dirs) {
     assert(r.finished && r.verified, "Incomplete or unverified download");
     assert(!r.severStream, "Use TAILSHARE_SINGLE_FAULT=1 for comparable runs");
     assert(["receiver", "sender", "slow", "baseline"].includes(r.mode));
-    assert(["off", "read", "chunk", "adaptive"].includes(r.earlyRetry));
+    assert(
+      ["off", "read", "chunk", "adaptive", "integrated"].includes(r.earlyRetry),
+    );
     rows.push({
       file_bytes: r.saved,
       mode: r.mode,
@@ -33,7 +35,7 @@ for (const dir of dirs) {
       total_ms: Math.round(r.seconds * 1000),
       longest_write_gap_ms: Math.round(r.maxGapMs),
       early_retries: r.earlyRetries,
-      deferred: Number(r.deferred ?? false),
+      deferred: r.deferred === undefined ? "" : Number(r.deferred),
       resume_requests: r.requests.length - 1,
       recheck_ms: r.checks.reduce((sum, check) => sum + check.ms, 0),
       paced_bytes: r.pacedBytes ?? 0,
