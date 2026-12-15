@@ -30,6 +30,7 @@ const usage = `TailShare • live read-only sharing on Linux
   tailshare service install|uninstall|status
   tailshare service enable|disable [--now]
   tailshare service start|stop|restart
+  tailshare config web-url [HTTPS_URL | --reset]   Show, save or reset the browser URL
   tailshare share PATH... [--name NAME] [--expires 24h] [--max-uses 1]
   tailshare list | transfers
   tailshare inspect ID
@@ -39,7 +40,37 @@ const usage = `TailShare • live read-only sharing on Linux
 
 Expiry accepts 15m, 24h, 7d, 30d, RFC3339 or never. Limit 0 allows unlimited
 visits. All share commands support --json. Share and links print secrets.
-Live folders include future additions. Dotfiles and symlinks are excluded.`
+Live folders include future additions. Dotfiles and symlinks are excluded.
+TAILSHARE_WEB_URL overrides the saved browser URL for this CLI or TUI.`
+
+func webURLCommand(paths share.Paths, args []string) error {
+	if len(args) < 1 || args[0] != "web-url" || len(args) > 2 {
+		return errors.New("use tailshare config web-url [HTTPS_URL | --reset]")
+	}
+	if len(args) == 1 {
+		base, err := paths.WebURL()
+		if err == nil {
+			fmt.Println(base)
+		}
+		return err
+	}
+	if args[1] == "--reset" {
+		if err := paths.ResetWebURL(); err != nil {
+			return err
+		}
+		fmt.Println("Removed the saved browser URL.")
+	} else {
+		base, err := paths.SaveWebURL(args[1])
+		if err != nil {
+			return err
+		}
+		fmt.Println("Saved browser URL", base)
+	}
+	if os.Getenv("TAILSHARE_WEB_URL") != "" {
+		fmt.Fprintln(os.Stderr, "TAILSHARE_WEB_URL still overrides this setting.")
+	}
+	return nil
+}
 
 func parseTime(raw string) (duration, until int64, err error) {
 	raw = strings.TrimSpace(raw)
@@ -171,6 +202,8 @@ func run(args []string) error {
 		return err
 	}
 	switch args[0] {
+	case "config":
+		return webURLCommand(paths, args[1:])
 	case "daemon":
 		if len(args) != 1 {
 			return errors.New("daemon takes no arguments")

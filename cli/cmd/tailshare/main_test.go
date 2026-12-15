@@ -98,9 +98,9 @@ func TestManagerNavigation(t *testing.T) {
 	}
 	m.back()
 	s := share.Summary{ID: "test", Name: "Album", State: "Ready", Sources: []share.Source{{Path: "Album"}}}
-	m.Update(commandDone{action: "share", result: share.Result{Shares: []share.Summary{s}, Link: "sensitive-link", Key: "sensitive-key"}})
-	if strings.Contains(m.View().Content, "sensitive-") {
-		t.Fatal("credentials visible by default")
+	m.Update(commandDone{action: "share", result: share.Result{Shares: []share.Summary{s}, Link: "https://share.example.org/#sensitive-link", Key: "sensitive-key"}})
+	if view := m.View().Content; strings.Contains(view, "sensitive-") || !strings.Contains(view, "https://share.example.org/") {
+		t.Fatal("show the public destination and mask the credentials")
 	}
 	m.Update(snapshot{revision: 0})
 	if m.screen != "link" {

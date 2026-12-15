@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -385,40 +386,75 @@ func TestRuntimeFallback(t *testing.T) {
 	}
 }
 
-func TestPrivateSocket(t *testing.T) {
-	paths := testPaths(t)
-	ctx, stop := context.WithCancel(t.Context())
-	defer stop()
+func startTestDaemon(t *testing.T, paths Paths, n network) func() {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- run(ctx, paths, offline) }()
+	go func() { done <- run(ctx, paths, n) }()
+	stop := sync.OnceFunc(func() {
+		cancel()
+		check(t, <-done)
+	})
+	t.Cleanup(stop)
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		if _, err := Call(paths, Request{Action: "list"}); err == nil {
-			break
+			return stop
 		}
 		if time.Now().After(deadline) {
 			t.Fatal("daemon did not start")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+func TestPrivateSocket(t *testing.T) {
+	t.Setenv("TAILSHARE_WEB_URL", "")
+	paths := testPaths(t)
+	stop := startTestDaemon(t, paths, offline)
 	fi, err := os.Stat(paths.socket())
 	check(t, err)
 	if fi.Mode().Perm() != 0600 {
 		t.Fatal("insecure socket")
 	}
 	dir := t.TempDir()
+	const saved = "https://files.example.org/receiver/"
+	_, err = paths.SaveWebURL(saved)
+	check(t, err)
 	out, err := Call(paths, Request{Action: "share", Paths: []string{dir}})
 	check(t, err)
-	if out.Key == "" || len(out.Shares) != 1 {
+	if out.Key == "" || len(out.Shares) != 1 || out.Link != saved+"#"+out.Key {
 		t.Fatal("missing result")
+	}
+	links := Request{Action: "links", ID: out.Shares[0].ID}
+	t.Setenv("TAILSHARE_WEB_URL", "https://other.example.org")
+	override, err := Call(paths, links)
+	check(t, err)
+	if override.Key != out.Key || override.Link != "https://other.example.org/#"+out.Key {
+		t.Fatal("override changed credentials or did not replace the base URL")
+	}
+	t.Setenv("TAILSHARE_WEB_URL", "https://example.org/#do-not-print-this")
+	if _, err := Call(paths, Request{Action: "share", Paths: []string{dir}}); !errors.Is(err, errWebURL) {
+		t.Fatal("invalid override did not prevent share creation")
 	}
 	list, err := Call(paths, Request{Action: "list"})
 	check(t, err)
-	if list.Key != "" || list.Link != "" || len(list.Shares) != 1 {
+	if list.Key != "" || list.Link != "" || len(list.Shares) != 1 || list.Shares[0].Uses != 0 {
 		t.Fatal("unsafe list")
 	}
+	t.Setenv("TAILSHARE_WEB_URL", "")
+	restored, err := Call(paths, links)
+	check(t, err)
+	if restored.Link != out.Link {
+		t.Fatal("lost saved setting")
+	}
+	check(t, paths.ResetWebURL())
+	defaultLink, err := Call(paths, links)
+	check(t, err)
+	if defaultLink.Link != site+"#"+out.Key {
+		t.Fatal("reset failed")
+	}
 	stop()
-	check(t, <-done)
 	if _, err := Call(paths, Request{Action: "list"}); !errors.Is(err, ErrOffline) {
 		t.Fatal("socket still active")
 	}

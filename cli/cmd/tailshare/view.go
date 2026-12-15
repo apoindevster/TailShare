@@ -164,6 +164,9 @@ func (m *model) reviewLines() []string {
 
 func (m *model) credentials() []string {
 	link, key := "••••••••••••••••", "••••••••••••••••"
+	if base, _, ok := strings.Cut(m.link.Link, "#"); ok {
+		link = base + "#" + link
+	}
 	if m.reveal {
 		link, key = m.link.Link, m.link.Key
 	}

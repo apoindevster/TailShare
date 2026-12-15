@@ -118,6 +118,16 @@ var ErrOffline = errors.New("daemon unavailable — start it with tailshare serv
 
 func Call(paths Paths, q Request) (Result, error) {
 	var res Result
+	var base string
+	if q.Action == "share" || q.Action == "links" {
+		// Check before creating a share, so a bad setting can't leave an
+		// active share behind when the client reports a configuration error.
+		var err error
+		base, err = paths.WebURL()
+		if err != nil {
+			return res, err
+		}
+	}
 	c, err := net.DialTimeout("unix", paths.socket(), time.Second)
 	if err != nil {
 		return res, ErrOffline
@@ -135,6 +145,10 @@ func Call(paths Paths, q Request) (Result, error) {
 	}
 	if res.Error != "" {
 		return Result{}, errors.New(res.Error)
+	}
+	if base != "" && res.Key != "" {
+		// Construct from the key so older running daemons work as well.
+		res.Link = base + "#" + res.Key
 	}
 	return res, nil
 }

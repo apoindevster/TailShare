@@ -62,6 +62,8 @@ tailshare tui
 
 Press **n** to create a live share. Review every selected path, choose an expiry and visit limit, then copy the link or key. **q** detaches the manager. The user service continues serving while the machine is awake and online. To stop and disable it, use `tailshare service disable --now`.
 
+For a [custom browser URL](cli/README.md#custom-browser-url), run `tailshare config web-url https://share.example.org/` with your own domain. Set `TAILSHARE_WEB_URL` to override it for a CLI command or TUI session.
+
 New files added to a shared folder become accessible under the same invitation. Connected recipients can **Refresh file list** without using another visit. If a file changes during download, refresh and retry. A daemon share starts with its own link. Closing a browser-hosted sender still ends that browser share.
 
 See the [Linux guide](cli/README.md) for Go installation from GitHub, foreground operation without systemd, logout behavior, command examples, local state, and file restrictions.

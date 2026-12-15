@@ -98,9 +98,8 @@ try {
     .waitFor({ state: "hidden" });
   step = "link confirmation";
   await click("Disconnect");
-  await page.evaluate((hash) => {
-    location.hash = hash;
-  }, new URL(link).hash);
+  assert.equal(new URL(link).origin, origin);
+  await page.evaluate((url) => location.assign(url), link);
   await page.getByRole("button", { name: "Browse first" }).waitFor();
   assert.equal(new URL(page.url()).hash, "");
   await click("Browse first");

@@ -50,6 +50,27 @@ User services normally follow your login session. If you need service after the 
 
 Without systemd, run `tailshare daemon` in the foreground under your preferred supervisor and open `tailshare tui` in another terminal as the same user with matching XDG paths. Stop the foreground process with Ctrl+C. Run only one daemon per state directory.
 
+## Custom browser URL
+
+To use a custom Pages domain, save the HTTPS address where you host the TailShare receiver. Include any deployment subdirectory, such as `https://example.org/TailShare/`. Only use a site you trust. Its JavaScript can read the invitation key in the URL fragment.
+
+```sh
+tailshare config web-url https://share.example.org/
+tailshare config web-url                 # Show the effective URL
+tailshare config web-url --reset         # Remove the saved setting
+```
+
+For a temporary override, set `TAILSHARE_WEB_URL` when launching the CLI or TUI.
+
+```sh
+TAILSHARE_WEB_URL=https://share.example.org/ tailshare tui
+TAILSHARE_WEB_URL=https://share.example.org/ tailshare links "$id"
+```
+
+The CLI and TUI check the environment first, then `$XDG_CONFIG_HOME/tailshare/web-url` (normally `~/.config/tailshare/web-url`), then the project's GitHub Pages URL. No service restart is needed. An invalid URL, including one containing credentials, a query or a fragment, is rejected before a share is created.
+
+The setting applies to new links and to links retrieved for existing shares. Reopen the invitation with **l** or run `tailshare links "$id"` to copy the updated URL. The TUI shows the destination while masking the key. Changing the URL preserves the key, expiry and visit count. Previously sent links still point to the old site. Browser-created shares continue to use the address of the open page.
+
 ## Create a live share
 
 1. Press **n**. Browse with arrow keys or **h/j/k/l**, toggle a file or folder with **Space**, or select the current directory with **.**. You can select from multiple directories.

@@ -25,7 +25,6 @@ import (
 	"tailscale.com/types/logger"
 )
 
-const site = "https://apoindevster.github.io/TailShare/"
 const maxShares = 32
 const maxTime = int64(365 * 24 * time.Hour / time.Millisecond)
 

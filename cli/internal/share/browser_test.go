@@ -69,19 +69,17 @@ func TestBrowser(t *testing.T) {
 	if err := os.WriteFile(file, bytes.Repeat([]byte{31}, 2<<20), 0600); err != nil {
 		t.Fatal(err)
 	}
-	m, err := newManager(paths, n)
-	if err != nil {
-		t.Fatal(err)
-	}
-	res, err := m.create(ctx, Request{Action: "share", Paths: []string{dir}, Limit: 1})
+	t.Setenv("TAILSHARE_WEB_URL", "")
+	_, err := paths.SaveWebURL(srv.URL)
 	check(t, err)
-	linked, err := m.create(ctx, Request{Action: "share", Paths: []string{file}, Limit: 1})
-	m.close()
-	if err != nil {
-		t.Fatal(err)
-	}
+	stop := startTestDaemon(t, paths, n)
+	res, err := Call(paths, Request{Action: "share", Paths: []string{dir}, Limit: 1})
+	check(t, err)
+	linked, err := Call(paths, Request{Action: "share", Paths: []string{file}, Limit: 1})
+	check(t, err)
+	stop()
 	// The original invitation must survive a completely new daemon.
-	m, err = newManager(paths, n)
+	m, err := newManager(paths, n)
 	if err != nil {
 		t.Fatal(err)
 	}
