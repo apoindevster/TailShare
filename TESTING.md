@@ -139,3 +139,56 @@ npm run check:dist
 npm run test:e2e
 TAILSHARE_NETWORK=1 npm run test:e2e -- tests/e2e/expiry-extension.spec.ts --project=chromium --project=mobile-chrome
 ```
+
+The extension subsequently shipped in `a36d120`. The GitHub Pages build and deployment succeeded, and the live bundle contained the new controls and protocol support.
+
+## Transfer throughput (2026-12-14)
+
+All measurements used synthetic files. The live tests loaded the deployed site and transferred through real Tailcat/WASM connections. Both browsers ran on one Linux machine with the same uplink. The receiver used Playwright's Pixel 7 profile and the in-memory browser download path. This setup cannot reproduce a phone's radio, power management, background suspension or filesystem.
+
+Times run from clicking download through browser download completion on an established connection. The test then checks all file names in a batch and compares every output byte with the source. The ZIPs use stored entries so compression cannot explain any timing difference. Packaging time for a sender-created ZIP is outside the measurement. A ZIP requested in TailShare still retrieves each file separately before the receiver saves the archive.
+
+### Linux desktop sender to Android Chrome emulation
+
+The test explicitly selects desktop input and the host browser's user agent for the sender, then checks both at runtime. Each live session reused the connection for three solo transfers, the batch tests and the first of two concurrent recipients. All downloads below matched their source bytes. No reconnect was observed.
+
+| Workload | Session 1 (s) | Session 2 (s) |
+| --- | ---: | ---: |
+| 4 MiB, three consecutive downloads | 2.34, 4.66, 5.58 | 3.66, 1.70, 5.04 |
+| Sixteen 16 KiB files, zipped before sharing | 1.24 | 1.26 |
+| Same files, downloaded separately | 2.20 | 4.06 |
+| Same files, ZIP created on receiver | 2.36 | 2.63 |
+| Two simultaneous receivers, 4 MiB each | 5.07 and 9.21 | 7.60 and 14.26 |
+
+The six solo transfers had a median of 4.16 s and ranged from 0.72 to 2.35 MiB/s. The largest variation within one connection was roughly threefold. Two recipients completed successfully together in both sessions, with the slower recipient taking nearly twice as long as the faster one. For many small files, creating one ZIP before sharing avoided repeated requests and was fastest in both sessions.
+
+A third live session downloaded and verified one 16 MiB file in 15.92 s (1.01 MiB/s). The receiver passed 8 MiB at about 6.5 s and 16 MiB at 15.85 s. The longest observed gap between reads was 245 ms. No reconnect was needed.
+
+### Additional observations
+
+An initial set of live runs inherited the Android profile on **both** peers. Of eight solo 4 MiB attempts, seven completed in 2.13–12.22 s. One showed 2.8 MB of 4 MB when the original test stopped at 120 s **total elapsed time**. The application waits for 120 s **without progress** during the data phase before attempting recovery. This observation cannot establish whether recovery would have succeeded. The test now allows 240 s per download and samples progress at both ends every 10 s. A follow-up 16 MiB transfer in this initial configuration took 24.25 s without reconnecting.
+
+With both tabs in one context and a local byte stream in place of the worker and network transport, three 4 MiB transfers took 0.132–0.139 s. This retains framing, hashing, rendering and the browser save path. It cannot distinguish delays in the worker, Go/WASM, relay or network. In an initial fast local batch, Playwright observed only six of sixteen separate downloads even though the receiver reported verification. The cause is unresolved. The control now uses ZIPs for batches and the live test checks all sixteen downloads individually.
+
+Three more desktop runs used a local production build and public relays. Median elapsed seconds were as follows.
+
+| Direction | One 4 MiB file | Sixteen 16 KiB files |
+| --- | ---: | ---: |
+| Browser to browser | 11.26 | 9.72 |
+| CLI to browser | 14.96 | 12.26 |
+| Browser to CLI | 9.89 | 14.99 |
+
+Browser receivers saved the batch as a ZIP. CLI uploads included connection setup and sent files separately. No main-thread long tasks were recorded in the measured phases. In the browser-to-browser single-file runs, about 7.2–12.4 s elapsed waiting for reads from the worker. Those waits also include the remote sender and network. A read already underway when timing starts may be omitted. File selection and test-side byte comparisons are excluded from the new timings, so earlier benchmark numbers are not directly comparable.
+
+### Repeat the measurements
+
+Build the site with `npm run build` and the CLI with `npm run build:test-cli` for the desktop matrix. The commands use a local preview of the build. Only the first command bypasses Tailcat transport. The other commands consume public relay bandwidth and run only when opted in.
+
+```sh
+TAILSHARE_THROUGHPUT=local npm run test:e2e -- tests/e2e/throughput.spec.ts --project=mobile-chrome --trace=off --output=test-results/local-control
+TAILSHARE_THROUGHPUT=1 npm run test:e2e -- tests/e2e/throughput.spec.ts --project=mobile-chrome --trace=off --repeat-each=2 --output=test-results/mobile-relay
+TAILSHARE_THROUGHPUT=sustained npm run test:e2e -- tests/e2e/throughput.spec.ts --project=mobile-chrome --trace=off --output=test-results/sustained
+TAILSHARE_BENCHMARK=1 npm run test:e2e -- tests/e2e/performance.spec.ts --project=chromium --trace=off --repeat-each=3 --output=test-results/matrix
+```
+
+The ignored Playwright output directories contain `throughput.json` or `measurements.json`. Read gaps and approximate MiB checkpoints include protocol framing. The sample is too small to estimate a service-wide failure rate.
