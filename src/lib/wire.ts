@@ -39,6 +39,7 @@ export class Wire {
   private pending: Uint8Array = new Uint8Array();
   private offset = 0;
   private cancellation = new AbortController();
+  private writes: Promise<void> = Promise.resolve();
   constructor(readonly conn: Connection) {}
   private io<T>(action: () => Promise<T>): Promise<T> {
     const signal = this.cancellation.signal;
@@ -95,7 +96,15 @@ export class Wire {
   async json(limit = MAX_JSON): Promise<Record<string, unknown>> {
     return controlMessage(await this.read(limit));
   }
-  async send(type: number, data: Uint8Array) {
+  send(type: number, data: Uint8Array): Promise<void> {
+    // A live policy update can be sent during a file or manifest write. Keep
+    // every complete frame together, including JSON frames split across writes.
+    // A failed write poisons the stream: never append to a torn frame.
+    this.writes = this.writes.then(() => this.writeFrame(type, data));
+    void this.writes.catch(() => {});
+    return this.writes;
+  }
+  private async writeFrame(type: number, data: Uint8Array) {
     if (!data.length || data.length > (type === 1 ? MAX_JSON : CHUNK))
       throw new Error("Frame exceeds protocol limit.");
     const header = new Uint8Array(5);

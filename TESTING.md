@@ -117,3 +117,25 @@ TAILSHARE_NETWORK=1 npm run test:e2e -- tests/e2e/resume.spec.ts --project=chrom
 The three existing Chromium public-relay checks also passed: invitation confirmation/key browsing and revocation, separate/single-file downloads, and use-limit enforcement with graceful disconnect. Together with the two new reconnect checks, five real-relay checks passed.
 
 The production build, distribution allowlist, and redacted source/bundle secret scans passed. No dependencies or Go/WASM bridge changes were added. This verifies a stream interruption over real relays plus deterministic long-outage simulation, not a physical Android phone changing Wi-Fi/mobile networks, six hours of real network loss, tab discard, or a disk writer surviving device sleep. Those remain device-level acceptance checks. Automatic resume applies to browser-to-browser transfers only; CLI retry behavior is unchanged.
+
+## Live expiry extension (2026-12-14)
+
+The local extension passed 174 TypeScript tests. Twenty new cases cover idle recipients, extending during a blocked destination write beyond the original deadline, switching to Never, learning a missed extension on reconnect, unchanged use limits and credentials, refusal after stop/expiry, invalid durations and the 24-hour horizon, legacy framing, serialized large frames, coalesced updates behind a stalled write, extension during manifest delivery, invalid/shortened policy messages, and refusal to commit after an unconfirmed deadline. Existing expiry tests also verify that sender revocation is immediate while the receiver's bounded refresh window cannot authorize a completed save.
+
+The full offline production-browser suite passed 61 checks across Chromium, Firefox, WebKit, Android Chrome emulation, and iPhone Safari emulation, with 49 intentional opt-in/duplicate skips. The new sender UI test verifies the action remains enabled during an upload, keyboard activation and visible focus, additive date/time changes, unchanged link, recipient updates, Never, Stop, and no horizontal overflow. Initial test-only assertions were corrected to enter keyboard modality before checking `:focus-visible` and to use the single-file completion wording.
+
+Four targeted real Tailcat/WASM relay checks passed with a desktop Chrome sender and desktop/Android Chrome-emulated receivers: two live-extension checks and two existing interrupted-stream recovery checks. The new test pauses an actual sender write, extends the deadline while uploading, verifies the receiver's date/time and unchanged invitation, compares the downloaded 1 MiB synthetic file byte-for-byte, then changes the idle share to Never and checks the receiver updates without a new file request. The recovery tests still verify resumption under a one-use limit. Mobile emulation is not a physical-device or background/screen-lock certification.
+
+Strict TypeScript, the production web build, static distribution validation, and redacted Gitleaks source/production-text scans passed. No dependencies or Go/WASM bridge code changed. README and security documentation describe the unchanged link/key, additive extension, 24-hour horizon, legacy-peer behavior, and 45-second receiver refresh window.
+
+Desktop (1440 CSS pixels) and mobile (390 CSS pixels) captures in `.impeccable/review/expiry-*.png` were inspected. A fresh generalist reviewer using Impeccable's fallback contract returned disposition `ship`, with no material fixes. A separate fresh fallback documenter confirmed this ordinary extension preserves PRODUCT.md, DESIGN.md, and `.impeccable/design.json`. The detector's 78 existing font/color advisories were reported without changing the incumbent system. Review artifacts and ephemeral test credentials remain ignored. The work was developed on a local feature branch; nothing was pushed or deployed for this change.
+
+To repeat the extension checks:
+
+```sh
+npm test
+npm run build:web
+npm run check:dist
+npm run test:e2e
+TAILSHARE_NETWORK=1 npm run test:e2e -- tests/e2e/expiry-extension.spec.ts --project=chromium --project=mobile-chrome
+```

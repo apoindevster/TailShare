@@ -4,6 +4,7 @@ import { createShare } from "../src/lib/model";
 import {
   ShareClient,
   ShareHost,
+  EXPIRY_REFRESH_GRACE,
   type HostTransfer,
   type Sink,
 } from "../src/lib/session";
@@ -177,7 +178,11 @@ describe("sender transfer events", () => {
           host.stop();
           client.close();
         } else if (reason === "disconnect") client.close();
-        else await vi.advanceTimersByTimeAsync(60_000);
+        else {
+          await vi.advanceTimersByTimeAsync(60_000);
+          expect(events.at(-1)?.state).toBe("interrupted");
+          await vi.advanceTimersByTimeAsync(EXPIRY_REFRESH_GRACE);
+        }
         gate.resolve();
         expect(await download).toBeInstanceOf(Error);
         // Let the host's failed write unwind after the client closes its sink.

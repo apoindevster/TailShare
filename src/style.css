@@ -700,6 +700,9 @@ select {
   padding-top: 19px;
   border-top: 1px solid var(--line);
 }
+.live-expiry {
+  margin-top: 20px;
+}
 .expiry-settings .expiry-label {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

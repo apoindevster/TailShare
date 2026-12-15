@@ -3,7 +3,8 @@ import { test, expect, type Page } from "@playwright/test";
 declare global {
   interface Window {
     uploadTest: {
-      connect(): Promise<number>;
+      connect(expiryUpdates?: boolean): Promise<number>;
+      expiry(id: number): number | null | undefined;
       request(id: number, index: number): void;
       finish(id: number): void;
       drop(id: number): void;
@@ -27,6 +28,7 @@ async function installRecipients(page: Page) {
       closed: boolean;
       flowing: boolean;
       writes: number;
+      expiresAt?: number | null;
     };
     const peers = new Map<number, Peer>();
     let accept!: (id: number) => void;
@@ -81,13 +83,15 @@ async function installRecipients(page: Page) {
         const message = JSON.parse(new TextDecoder().decode(data!.subarray(5)));
         if (message.type === "manifest") {
           peer.entries = message.entries;
+          peer.expiresAt = message.expiresAt;
           peer.ready();
         }
+        if (message.type === "expiry") peer.expiresAt = message.expiresAt;
       }
       return null;
     };
     window.uploadTest = {
-      async connect() {
+      async connect(expiryUpdates = false) {
         const id = ++next;
         let ready!: () => void;
         const promise = new Promise<void>((resolve) => {
@@ -107,10 +111,13 @@ async function installRecipients(page: Page) {
         const token = new URLSearchParams(new URL(link).hash.slice(1)).get(
           "key",
         );
-        enqueue(peer, { type: "hello", version: 1, token });
+        enqueue(peer, { type: "hello", version: 1, token, expiryUpdates });
         accept(id);
         await promise;
         return id;
+      },
+      expiry(id) {
+        return peers.get(id)?.expiresAt;
       },
       request(id, index) {
         const peer = peers.get(id)!;
@@ -259,4 +266,93 @@ test("sender shows concurrent progress, bounded history, interruptions, and a cl
   await page.getByRole("button", { name: "Stop sharing", exact: true }).click();
   expect(errors).toEqual([]);
   expect(relayRequests).toEqual([]);
+});
+
+test("sender extends a live share during upload, preserves its link, and can remove the deadline", async ({
+  page,
+}, info) => {
+  if (info.project.name === "chromium")
+    await page.setViewportSize({ width: 1440, height: 1000 });
+  if (info.project.name === "mobile-safari")
+    await page.setViewportSize({ width: 390, height: 844 });
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.goto("/");
+  await page
+    .getByLabel("Choose files to share", { exact: true })
+    .setInputFiles({
+      name: "synthetic-neon-recording.bin",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.alloc(256 * 1024, 17),
+    });
+  await installRecipients(page);
+  await page.getByLabel("Link & key expiry").selectOption("15");
+  await page
+    .getByRole("button", { name: "Create share link", exact: true })
+    .click();
+  const link = page.getByLabel("Private share link", { exact: true });
+  const original = await link.inputValue();
+  const time = page.locator(".expires-at time");
+  const deadline = await time.getAttribute("datetime");
+  await page.evaluate(async () => {
+    const id = await window.uploadTest.connect(true);
+    window.uploadTest.request(id, 0);
+  });
+  const uploads = page.getByRole("region", { name: "Uploads", exact: true });
+  await expect(uploads.getByRole("progressbar")).toHaveAttribute(
+    "value",
+    "65536",
+  );
+  const extend = page.getByRole("button", {
+    name: "Extend share",
+    exact: true,
+  });
+  await expect(extend).toBeEnabled();
+  await page.getByLabel("Extend link validity").selectOption("15");
+  await page.keyboard.press("Tab");
+  await extend.focus();
+  await expect(extend).toHaveCSS("outline-width", "2px");
+  await page.keyboard.press("Enter");
+  await expect(time).toHaveAttribute(
+    "datetime",
+    new Date(Date.parse(deadline!) + 15 * 60_000).toISOString(),
+  );
+  await expect(link).toHaveValue(original);
+  await expect(
+    page.getByText("Validity extended.", { exact: false }),
+  ).toBeVisible();
+  await expect(uploads.getByRole("status")).toHaveText("1 active");
+  if (["chromium", "mobile-safari"].includes(info.project.name)) {
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      window.scrollTo(0, 0);
+    });
+    await page.screenshot({
+      path: `.impeccable/review/expiry-${info.project.name}.png`,
+      fullPage: true,
+      animations: "disabled",
+      mask: [link],
+    });
+  }
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+  ).toBe(true);
+  await page.evaluate(() => window.uploadTest.finish(1));
+  await expect(uploads.getByRole("listitem")).toContainText("Sent");
+  await expect
+    .poll(() => page.evaluate(() => window.uploadTest.expiry(1)))
+    .toBe(Date.parse(deadline!) + 15 * 60_000);
+  await page.getByLabel("Extend link validity").selectOption("never");
+  await extend.click();
+  await expect(page.getByLabel("Extend link validity")).toHaveCount(0);
+  await expect(page.locator(".expires-at")).toContainText("No time limit");
+  await expect
+    .poll(() => page.evaluate(() => window.uploadTest.expiry(1)))
+    .toBeNull();
+  await expect(link).toHaveValue(original);
+  await page.getByRole("button", { name: "Stop sharing", exact: true }).click();
+  await expect(link).toHaveCount(0);
+  expect(errors).toEqual([]);
 });

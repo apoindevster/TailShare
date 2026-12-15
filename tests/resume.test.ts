@@ -7,6 +7,7 @@ import { createShare, type LocalShare } from "../src/lib/model";
 import {
   ShareClient,
   ShareHost,
+  EXPIRY_REFRESH_GRACE,
   MAX_RESUME_VISITS,
   type HostEvent,
   type Progress,
@@ -321,7 +322,7 @@ describe("browser transfer recovery", () => {
       const task = r.client
         .receive(manifest.entries[0], out)
         .catch((error) => error);
-      await vi.advanceTimersByTimeAsync(60_001);
+      await vi.advanceTimersByTimeAsync(60_001 + EXPIRY_REFRESH_GRACE);
       expect(await task).toMatchObject({
         message: expect.stringMatching(/expired/),
       });

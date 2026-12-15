@@ -19,9 +19,32 @@ import {
   type Connection,
 } from "./wire";
 import { PORT, tailcat, type Listener, type Transport } from "./transport";
+import { ControlInbox } from "./control-inbox";
 
 export const MAX_RESUME_VISITS = 64;
 const RETRY_DELAYS = [1000, 2000, 5000, 15_000, 30_000, 60_000];
+export const EXPIRY_REFRESH_GRACE = 45_000;
+const MAX_EXPIRY_AHEAD = 24 * 60 * 60_000;
+function validExpiry(value: unknown): value is number | null {
+  return (
+    value === null ||
+    (typeof value === "number" &&
+      Number.isSafeInteger(value) &&
+      value > Date.now() &&
+      value <= 8.64e15)
+  );
+}
+function isExtension(previous: number | null, next: number | null) {
+  return (
+    previous === next ||
+    (previous !== null && (next === null || next > previous))
+  );
+}
+type ExpiryPeer = {
+  announced: number | null;
+  ready: boolean;
+  sending: boolean;
+};
 const isToken = (value: unknown): value is string =>
   typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 type Visit = {
@@ -55,6 +78,7 @@ export type HostEvent =
   | { type: "sent"; name: string; bytes: number }
   | { type: "upload"; transfer: HostTransfer }
   | { type: "uses"; count: number; limit: number | null }
+  | { type: "expiry"; expiresAt: number | null; legacyRecipients: number }
   | { type: "expired"; reason: "time" | "uses" };
 export type HostTransfer = {
   id: number;
@@ -68,7 +92,7 @@ export type HostTransfer = {
 };
 export class ShareHost {
   readonly token = shareToken();
-  readonly expiresAt: number | null;
+  private deadline: number | null;
   readonly maxUses: number | null;
   private listener?: Listener;
   private connections = new Map<Connection, Wire>();
@@ -76,6 +100,7 @@ export class ShareHost {
   private transferID = 0;
   private peers = new Set<Connection>();
   private visits = new Map<string, Visit>();
+  private expiryPeers = new Map<Connection, ExpiryPeer>();
   private uses = 0;
   private stopped = false;
   private timer?: ReturnType<typeof setTimeout>;
@@ -102,13 +127,82 @@ export class ShareHost {
       throw new Error(
         `Choose between 1 and ${MAX_SHARE_USES} recipient connections.`,
       );
-    this.expiresAt = minutes === null ? null : Date.now() + minutes * 60_000;
+    this.deadline = minutes === null ? null : Date.now() + minutes * 60_000;
     this.maxUses = maxUses;
     validateManifest({
       version: 1,
       entries: share.entries,
       expiresAt: this.expiresAt,
     });
+  }
+  get expiresAt() {
+    return this.deadline;
+  }
+  extend(minutes: number | null) {
+    if (!this.listener || this.ended)
+      throw new Error(
+        "This share has ended. Create a new link to share again.",
+      );
+    if (this.deadline === null)
+      throw new Error("This share already has no time limit.");
+    if (
+      minutes !== null &&
+      (!Number.isSafeInteger(minutes) || minutes < 1 || minutes > 1440)
+    )
+      throw new Error(
+        "Choose an extension between 1 minute and 24 hours, or Never.",
+      );
+    const next = minutes === null ? null : this.deadline + minutes * 60_000;
+    if (next !== null && next - Date.now() > MAX_EXPIRY_AHEAD)
+      throw new Error("Keep expiry within 24 hours from now, or choose Never.");
+    this.deadline = next;
+    this.armExpiry();
+    for (const conn of this.expiryPeers.keys()) this.announceExpiry(conn);
+    this.event({
+      type: "expiry",
+      expiresAt: next,
+      legacyRecipients: [...this.peers].filter(
+        (conn) => !this.expiryPeers.has(conn),
+      ).length,
+    });
+    return next;
+  }
+  private armExpiry() {
+    clearTimeout(this.timer);
+    if (this.deadline !== null && !this.stopped)
+      this.timer = setTimeout(
+        () => {
+          // A stale queued timer must not revoke a newly extended share.
+          if (hasExpired(this.deadline)) this.expire("time");
+          else this.armExpiry();
+        },
+        Math.max(0, this.deadline - Date.now()),
+      );
+  }
+  private announceExpiry(conn: Connection) {
+    const peer = this.expiryPeers.get(conn),
+      wire = this.connections.get(conn);
+    if (
+      !peer ||
+      !wire ||
+      !peer.ready ||
+      peer.sending ||
+      this.ended ||
+      peer.announced === this.deadline
+    )
+      return;
+    peer.sending = true;
+    // Coalesce repeated clicks: one policy write per peer may be pending, plus
+    // the latest deadline. Wire serializes it with the file/manifest frames.
+    const expiresAt = this.deadline;
+    void wire
+      .sendJSON({ type: "expiry", expiresAt })
+      .then(() => {
+        peer.announced = expiresAt;
+        peer.sending = false;
+        this.announceExpiry(conn);
+      })
+      .catch(() => wire.close());
   }
   async start(): Promise<Invite> {
     const listener = await this.transport.listen((conn) => {
@@ -119,11 +213,7 @@ export class ShareHost {
       throw new Error("Sharing was stopped.");
     }
     this.listener = listener;
-    if (this.expiresAt !== null)
-      this.timer = setTimeout(
-        () => this.expire("time"),
-        Math.max(0, this.expiresAt - Date.now()),
-      );
+    this.armExpiry();
     return { address: listener.addr, token: this.token };
   }
   stop() {
@@ -131,6 +221,7 @@ export class ShareHost {
     this.stopped = true;
     clearTimeout(this.timer);
     this.visits.clear();
+    this.expiryPeers.clear();
     for (const [conn, transfer] of this.transfers)
       this.report(conn, { ...transfer, state: "interrupted" });
     this.listener?.close();
@@ -236,6 +327,12 @@ export class ShareHost {
       // Local ordinal only: no peer address, key, or claimed identity is exposed.
       const recipient = visit?.recipient ?? this.uses;
       this.peers.add(conn);
+      if (hello.expiryUpdates === true)
+        this.expiryPeers.set(conn, {
+          announced: this.deadline,
+          ready: false,
+          sending: false,
+        });
       this.event({ type: "peers", count: this.peers.size });
       await wire.sendJSON({
         type: "manifest",
@@ -243,7 +340,13 @@ export class ShareHost {
         entries: this.share.entries,
         expiresAt: this.expiresAt,
         ...(resumeToken ? { resumeToken } : {}),
+        ...(hello.expiryUpdates === true ? { expiryUpdates: true } : {}),
       });
+      const expiryPeer = this.expiryPeers.get(conn);
+      if (expiryPeer) {
+        expiryPeer.ready = true;
+        this.announceExpiry(conn);
+      }
       while (!this.ended) {
         const request = await wire.json(4096);
         ensureLive();
@@ -365,6 +468,7 @@ export class ShareHost {
       if (transfer) this.report(conn, { ...transfer, state: "interrupted" });
       wire.close();
       this.connections.delete(conn);
+      this.expiryPeers.delete(conn);
       if (this.peers.delete(conn))
         this.event({ type: "peers", count: this.peers.size });
       if (visit?.conn === conn && resumeToken && !this.stopped) {
@@ -430,6 +534,10 @@ function bounded<T>(
 
 export class ShareClient {
   private wire?: Wire;
+  private inbox?: ControlInbox;
+  private expiryUpdates = false;
+  private retime?: () => void;
+  private renewed?: () => void;
   private busy = false;
   private stopped = false;
   private invite?: Invite;
@@ -437,7 +545,10 @@ export class ShareClient {
   private cancellation = new AbortController();
   private wakeRetry?: () => void;
   manifest?: Manifest;
-  constructor(private transport: Transport = tailcat) {}
+  constructor(
+    private transport: Transport = tailcat,
+    private onExpiry: (expiresAt: number | null) => void = () => {},
+  ) {}
   async connect(invite: Invite) {
     this.invite = { ...invite };
     try {
@@ -451,6 +562,8 @@ export class ShareClient {
   private async open(resuming: boolean) {
     const invite = this.invite;
     if (!invite || this.stopped) throw new Error("Connection cancelled.");
+    this.inbox?.close();
+    this.inbox = undefined;
     this.wire?.close();
     let finished = false;
     let wire: Wire | undefined;
@@ -473,15 +586,25 @@ export class ShareClient {
         version: 1,
         token: invite.token,
         resume: resuming ? this.resumeToken : true,
+        expiryUpdates: true,
       });
       const message = await wire.json();
       if (message.type !== "manifest")
         throw new Error("Unexpected share response.");
       const manifest = validateManifest(message);
+      const expiryUpdates = message.expiryUpdates === true;
       if (
         resuming &&
         (message.resumeToken !== this.resumeToken ||
-          JSON.stringify(manifest) !== JSON.stringify(this.manifest))
+          manifest.version !== this.manifest!.version ||
+          JSON.stringify(manifest.entries) !==
+            JSON.stringify(this.manifest!.entries) ||
+          (manifest.expiresAt !== this.manifest!.expiresAt &&
+            !(
+              this.expiryUpdates &&
+              expiryUpdates &&
+              isExtension(this.manifest!.expiresAt, manifest.expiresAt)
+            )))
       )
         throw new Error(
           "The share changed while reconnecting. Download discarded.",
@@ -489,7 +612,28 @@ export class ShareClient {
       if (message.resumeToken !== undefined && !isToken(message.resumeToken))
         throw new Error("Invalid reconnect credentials.");
       this.resumeToken = message.resumeToken as string | undefined;
+      const previous = this.manifest?.expiresAt;
       this.manifest = manifest;
+      this.expiryUpdates = expiryUpdates;
+      if (expiryUpdates)
+        this.inbox = new ControlInbox(wire, (control) => {
+          if (control.type !== "expiry") return false;
+          const next = control.expiresAt;
+          if (
+            !validExpiry(next) ||
+            !isExtension(this.manifest!.expiresAt, next)
+          )
+            throw new Error(
+              "Invalid share expiry update. Reconnect before downloading.",
+            );
+          this.manifest = { ...this.manifest!, expiresAt: next };
+          this.retime?.();
+          this.renewed?.();
+          this.onExpiry(next);
+          return true;
+        });
+      if (previous !== undefined && previous !== manifest.expiresAt)
+        this.onExpiry(manifest.expiresAt);
     })();
     try {
       await bounded(
@@ -509,6 +653,7 @@ export class ShareClient {
   close() {
     this.stopped = true;
     this.cancellation.abort();
+    this.inbox?.close();
     this.wire?.close();
     this.invite = undefined;
     this.resumeToken = undefined;
@@ -523,7 +668,7 @@ export class ShareClient {
     const timer = setTimeout(() => this.wire?.close(), 1500);
     try {
       await this.wire.sendJSON({ type: "bye" });
-      await this.wire.json(4096);
+      await (this.inbox ?? this.wire).json(4096);
     } catch {
       // Local cleanup still wins when the sender is offline.
     } finally {
@@ -533,10 +678,35 @@ export class ShareClient {
   }
   private get timeLeft() {
     const expiresAt = this.manifest?.expiresAt;
-    return expiresAt == null ? Infinity : Math.max(0, expiresAt - Date.now());
+    // A bounded refresh window permits a delayed extension to arrive. The
+    // sender still enforces its deadline, and saving requires explicit renewal.
+    return expiresAt == null
+      ? Infinity
+      : Math.max(
+          0,
+          expiresAt +
+            (this.expiryUpdates ? EXPIRY_REFRESH_GRACE : 0) -
+            Date.now(),
+        );
   }
   retryNow() {
     this.wakeRetry?.();
+  }
+  private async confirmExpiry() {
+    if (!hasExpired(this.manifest!.expiresAt)) return;
+    // The last data/end frames can precede a policy update in the same stream.
+    // Give the inbox a chance to read it before reopening the connection.
+    try {
+      await bounded(
+        new Promise<void>((resolve) => {
+          this.renewed = resolve;
+        }),
+        Math.min(5000, this.timeLeft),
+        this.cancellation.signal,
+      );
+    } finally {
+      this.renewed = undefined;
+    }
   }
   private async retryDelay(milliseconds: number) {
     const signal = this.cancellation.signal;
@@ -575,7 +745,7 @@ export class ShareClient {
       this.busy ||
       !selected ||
       JSON.stringify(selected) !== JSON.stringify(entry) ||
-      hasExpired(this.manifest!.expiresAt)
+      this.timeLeft === 0
     ) {
       await sink.abort().catch(() => {});
       throw new Error("Reconnect before downloading.");
@@ -586,17 +756,25 @@ export class ShareClient {
     let retries = 0;
     let reconnect = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const touch = (milliseconds = 120_000) => {
+    let idleUntil = 0;
+    let saving = false;
+    const arm = () => {
       clearTimeout(timer);
+      if (saving) return;
       const wire = this.wire;
       timer = setTimeout(
         () => wire?.close(),
-        Math.min(milliseconds, this.timeLeft),
+        Math.max(0, Math.min(idleUntil - Date.now(), this.timeLeft)),
       );
     };
+    const touch = (milliseconds = 120_000) => {
+      idleUntil = Date.now() + milliseconds;
+      arm();
+    };
+    this.retime = arm;
     const ensureLive = () => {
       if (this.stopped) throw new Error("Download cancelled.");
-      if (hasExpired(this.manifest!.expiresAt))
+      if (this.timeLeft === 0)
         throw new Error(
           "This share expired. Download discarded; ask the sender for a new share.",
         );
@@ -612,6 +790,7 @@ export class ShareClient {
     // succeeded, so replaying it could corrupt a file or a streaming ZIP.
     const save = async (action: () => Promise<void>) => {
       clearTimeout(timer);
+      saving = true;
       try {
         await action();
       } catch (cause) {
@@ -619,6 +798,8 @@ export class ShareClient {
           "The browser could not save the download. Check free space and file permissions, then try again.",
           { cause },
         );
+      } finally {
+        saving = false;
       }
     };
     try {
@@ -629,6 +810,7 @@ export class ShareClient {
           if (reconnect) await this.open(true);
           ensureLive();
           const wire = this.wire!;
+          const reader = this.inbox ?? wire;
           touch(15_000);
           await wire.sendJSON({
             type: "get",
@@ -642,7 +824,7 @@ export class ShareClient {
                 }
               : {}),
           });
-          let start = await wire.json(4096);
+          let start = await reader.json(4096);
           while (
             this.resumeToken &&
             bytes > 0 &&
@@ -653,7 +835,7 @@ export class ShareClient {
             ensureLive();
             report("checking");
             touch();
-            start = await wire.json(4096);
+            start = await reader.json(4096);
           }
           if (
             start.type !== "start" ||
@@ -667,7 +849,7 @@ export class ShareClient {
           report();
           touch();
           while (bytes < entry.size) {
-            const frame = await wire.read(4096);
+            const frame = await reader.read(4096);
             ensureLive();
             if (frame.type === 1) controlMessage(frame);
             if (
@@ -687,7 +869,7 @@ export class ShareClient {
             report();
             touch();
           }
-          const end = await wire.json(4096);
+          const end = await reader.json(4096);
           if (
             end.type !== "end" ||
             end.id !== entry.id ||
@@ -695,12 +877,18 @@ export class ShareClient {
           )
             throw new Error("File verification failed. Download discarded.");
           ensureLive();
+          if (this.expiryUpdates) await this.confirmExpiry();
+          if (hasExpired(this.manifest!.expiresAt))
+            throw new ConnectionError(
+              "Waiting for the sender to confirm the extended expiry.",
+            );
           await save(() => sink.close());
           break;
         } catch (error) {
           clearTimeout(timer);
           ensureLive();
           if (!(error instanceof ConnectionError)) throw error;
+          this.inbox?.throwIfInvalid();
           this.wire?.close();
           if (!this.resumeToken)
             throw new Error(
@@ -721,6 +909,7 @@ export class ShareClient {
       throw error;
     } finally {
       clearTimeout(timer);
+      this.retime = undefined;
       this.busy = false;
       hash.destroy();
     }

@@ -2,7 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 import { File } from "node:buffer";
 import { unzipSync, strFromU8 } from "fflate";
 import { createShare } from "../src/lib/model";
-import { ShareClient, ShareHost, type Sink } from "../src/lib/session";
+import {
+  ShareClient,
+  ShareHost,
+  EXPIRY_REFRESH_GRACE,
+  type Sink,
+} from "../src/lib/session";
 import { memorySink, downloadZip } from "../src/lib/download";
 import { Wire, MAX_JSON, CHUNK } from "../src/lib/wire";
 import { connectionPair, memoryTransport } from "./helpers";
@@ -508,9 +513,11 @@ describe("share expiry policies", () => {
       const manifest = await client.connect(invite);
       // Move wall time without running timers, like a suspended browser resuming.
       vi.setSystemTime(host.expiresAt!);
+      expect(() => host.extend(15)).toThrow(/ended/);
       await expect(
         new ShareClient(transport).connect(invite),
       ).rejects.toThrow();
+      vi.setSystemTime(host.expiresAt! + EXPIRY_REFRESH_GRACE);
       const out = capture();
       await expect(
         client.receive(manifest.entries[0], out.sink),
@@ -541,7 +548,7 @@ describe("share expiry policies", () => {
           ...out.sink,
           async write(bytes) {
             await out.sink.write(bytes);
-            vi.setSystemTime(host.expiresAt!);
+            vi.setSystemTime(host.expiresAt! + EXPIRY_REFRESH_GRACE);
           },
         }),
       ).rejects.toThrow();

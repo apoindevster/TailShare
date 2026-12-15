@@ -109,6 +109,7 @@ export function App() {
   const [uploadMode, setUploadMode] = useState<UploadMode>("flat");
   const [invite, setInvite] = useState<Invite>();
   const [expires, setExpires] = useState("60");
+  const [extension, setExtension] = useState("60");
   const [maxUses, setMaxUses] = useState(1);
   const [connectionCap, setConnectionCap] = useState<number | null>(null);
   const [uses, setUses] = useState(0);
@@ -256,7 +257,9 @@ export function App() {
           setCliTrail([]);
         }
       } else {
-        const receiver = new ShareClient();
+        const receiver = new ShareClient(undefined, (expiresAt) => {
+          if (generation.current === current) setActiveUntil(expiresAt);
+        });
         next = receiver;
         client.current = receiver;
         manifest = await receiver.connect(parsed.invite);
@@ -266,7 +269,11 @@ export function App() {
         return;
       }
       setRemote(manifest.entries);
-      setActiveUntil(manifest.expiresAt);
+      setActiveUntil(
+        next instanceof ShareClient
+          ? next.manifest!.expiresAt
+          : manifest.expiresAt,
+      );
       setConnected(true);
       setCliSource(parsed.kind === "cli");
       setPath("");
@@ -354,6 +361,14 @@ export function App() {
         if (generation.current !== current) return;
         if (event.type === "peers") setPeers(event.count);
         if (event.type === "upload") uploadUpdates.report(event.transfer);
+        if (event.type === "expiry") {
+          setActiveUntil(event.expiresAt);
+          setNotice(
+            event.legacyRecipients
+              ? "Validity extended. The link and key are unchanged. Some recipients are on an older version and may need to reconnect at the previous expiry."
+              : "Validity extended. The link and key are unchanged; connected recipients update automatically.",
+          );
+        }
         if (event.type === "uses") {
           setUses(event.count);
           if (event.limit !== null && event.count >= event.limit)
@@ -389,6 +404,14 @@ export function App() {
       if (generation.current === current) setError(errorMessage(err));
     } finally {
       if (generation.current === current) setBusy("");
+    }
+  }
+  function extendShare() {
+    clearFeedback();
+    try {
+      host.current?.extend(extension === "never" ? null : Number(extension));
+    } catch (err) {
+      setError(errorMessage(err));
     }
   }
   async function sendToCLI() {
@@ -1492,7 +1515,7 @@ export function App() {
                   {expires === "uses"
                     ? invalidUses
                       ? `Enter a whole number from 1 to ${MAX_SHARE_USES}.`
-                      : "One use is one recipient connection. Reconnecting counts again. Current recipients can finish after the last use."
+                      : "One use is one recipient visit. Automatic recovery keeps the same visit. Current recipients can finish after the last use."
                     : expires === "never"
                       ? "No time limit. Closing this tab or stopping sharing revokes the link and key."
                       : "The link, key, and active transfers close when the time runs out."}
@@ -1503,7 +1526,9 @@ export function App() {
               <div className="expires-at">
                 Expires at{" "}
                 <time dateTime={new Date(activeUntil).toISOString()}>
-                  {new Date(activeUntil).toLocaleTimeString([], {
+                  {new Date(activeUntil).toLocaleString([], {
+                    month: "short",
+                    day: "numeric",
                     hour: "2-digit",
                     minute: "2-digit",
                   })}
@@ -1515,6 +1540,30 @@ export function App() {
                 {cliSource
                   ? "Available while the sender’s CLI is running."
                   : "No time limit · Keep the sender’s tab open."}
+              </div>
+            )}
+            {invite && activeUntil !== null && activeUntil > 0 && (
+              <div className="expiry-settings live-expiry">
+                <label className="expiry-label">
+                  Extend link validity
+                  <select
+                    value={extension}
+                    aria-describedby="extension-help"
+                    onChange={(event) => setExtension(event.target.value)}
+                  >
+                    <option value="15">+15 minutes</option>
+                    <option value="60">+1 hour</option>
+                    <option value="240">+4 hours</option>
+                    <option value="never">Never (while tab is open)</option>
+                  </select>
+                </label>
+                <button className="button secondary" onClick={extendShare}>
+                  Extend share
+                </button>
+                <p id="extension-help">
+                  Adds time to the current expiry, even during uploads. Same
+                  link and key. Up to 24 hours ahead, or Never.
+                </p>
               </div>
             )}
             {active && (
