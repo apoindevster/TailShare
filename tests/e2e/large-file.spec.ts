@@ -41,11 +41,15 @@ type DiskStats = {
   maxGapMs: number;
   gaps: { after: number; ms: number }[];
   earlyRetries: number;
+  deferred: boolean;
+  pacedBytes: number;
   transportBytes: number;
   longestReadMs: number;
   dials: { ms: number; outcome: "connecting" | "opened" | "failed" }[];
   lastWrite: number;
   outageAt: number;
+  outageMs: number;
+  nextEightMiBMs: number;
   severedAt: number;
   requests: { offset: number; saved: number; ms: number }[];
   milestones: { bytes: number; ms: number }[];
@@ -63,12 +67,26 @@ declare global {
 // The receiver is a disposable persistent profile so OPFS is disk-backed.
 async function installWriter(
   page: Page,
-  size: number,
-  faults: boolean,
-  earlyRetry: "read" | "chunk" | undefined,
+  options: {
+    size: number;
+    faults: boolean;
+    earlyRetry: "read" | "chunk" | "adaptive" | undefined;
+    severStream: boolean;
+    slowBps: number;
+    faultPercent: number;
+    minimumKiB: number;
+  },
 ) {
   await page.evaluate(
-    ({ size, faults, earlyRetry }) => {
+    ({
+      size,
+      faults,
+      earlyRetry,
+      severStream,
+      slowBps,
+      faultPercent,
+      minimumKiB,
+    }) => {
       const stats: DiskStats = (window.diskStats = {
         saved: 0,
         writes: 0,
@@ -78,10 +96,14 @@ async function installWriter(
         maxGapMs: 0,
         gaps: [],
         earlyRetries: 0,
+        deferred: false,
+        pacedBytes: 0,
         transportBytes: 0,
         longestReadMs: 0,
         dials: [],
         outageAt: 0,
+        outageMs: 0,
+        nextEightMiBMs: 0,
         severedAt: 0,
         requests: [],
         milestones: [],
@@ -107,12 +129,39 @@ async function installWriter(
         }
       };
       const io = window.tailshareIO;
+      // Hold only one worker read per connection. A reconnect must pass the
+      // same slow section of the file again, even though the dial is fast.
+      const remainders = new Map<number, Uint8Array>();
+      let dataConnection = -1;
+      async function pacedRead(id: number) {
+        const data = remainders.get(id) ?? (await io("read", id));
+        if (!data) return data;
+        remainders.delete(id);
+        if (
+          id !== dataConnection ||
+          !stats.outageAt ||
+          stats.saved >= stats.outageAt + 2 * 65536
+        )
+          return data;
+        const n = Math.min(data.length, 1024);
+        if (n < data.length) remainders.set(id, data.subarray(n));
+        await new Promise((resolve) =>
+          setTimeout(resolve, (n * 1000) / slowBps),
+        );
+        stats.pacedBytes += n;
+        return data.subarray(0, n);
+      }
+      // Recent fragments in this incomplete chunk. Bounded to one sample
+      // per second and cleared on each successful destination write.
+      const recent: { at: number; bytes: number }[] = [];
       window.tailshareIO = async (op, id, bytes) => {
+        if (op === "close") remainders.delete(id);
         if (op === "write" && bytes?.[0] === 1) {
           const message = JSON.parse(
             new TextDecoder().decode(bytes.subarray(5)),
           );
           if (message.type === "get") {
+            dataConnection = id;
             started ||= performance.now();
             stats.requests.push({
               offset: message.offset,
@@ -126,7 +175,8 @@ async function installWriter(
         // Leave the production app's retry path and verification unchanged.
         let deadline: ReturnType<typeof setTimeout> | undefined;
         const since = performance.now();
-        const operation = io(op, id, bytes);
+        const operation =
+          slowBps && op === "read" ? pacedRead(id) : io(op, id, bytes);
         const probe =
           earlyRetry && op === "read" && !stats.dials.length && stats.saved > 0;
         let result;
@@ -136,13 +186,28 @@ async function installWriter(
                 operation,
                 new Promise<never>((_, reject) => {
                   const check = () => {
-                    const left =
-                      30_000 -
-                      (performance.now() -
-                        (earlyRetry === "read" ? since : last));
+                    const now = performance.now();
+                    const age = now - (earlyRetry === "read" ? since : last);
+                    const left = 30_000 - age;
                     if (left > 0) {
                       deadline = setTimeout(check, left);
                       return;
+                    }
+                    // Keep waiting for a slow but advancing chunk. The app's
+                    // normal 120 s deadline still limits the total wait.
+                    if (earlyRetry === "adaptive") {
+                      const delivered = recent.reduce(
+                        (n, s) => n + (now - s.at <= 15_000 ? s.bytes : 0),
+                        0,
+                      );
+                      if (
+                        delivered >= minimumKiB * 1024 &&
+                        now - recent.at(-1)!.at <= 5000
+                      ) {
+                        stats.deferred = true;
+                        deadline = setTimeout(check, 5000);
+                        return;
+                      }
                     }
                     stats.earlyRetries++;
                     reject(
@@ -157,6 +222,20 @@ async function installWriter(
           if (deadline !== undefined) clearTimeout(deadline);
         }
         if (op === "read" && result && started) {
+          if (earlyRetry === "adaptive" && !stats.dials.length) {
+            const now = performance.now();
+            const previous = recent.at(-1);
+            if (
+              previous &&
+              Math.floor(now / 1000) === Math.floor(previous.at / 1000)
+            ) {
+              previous.at = now;
+              previous.bytes += result.length;
+            } else {
+              recent.push({ at: now, bytes: result.length });
+              if (recent.length > 16) recent.shift();
+            }
+          }
           stats.longestReadMs = Math.max(
             stats.longestReadMs,
             Math.round(performance.now() - since),
@@ -165,7 +244,7 @@ async function installWriter(
         }
         if (
           op === "read" &&
-          faults &&
+          severStream &&
           !stats.severedAt &&
           stats.saved >= size * 0.75
         ) {
@@ -200,6 +279,7 @@ async function installWriter(
                 }
                 stats.writes++;
                 stats.saved += bytes.length;
+                recent.length = 0;
                 last = now;
                 stats.lastWrite = Math.round(now - started);
                 if (stats.saved >= (size * (stats.milestones.length + 1)) / 10)
@@ -207,10 +287,23 @@ async function installWriter(
                     bytes: stats.saved,
                     ms: stats.lastWrite,
                   });
-                if (faults && !stats.outageAt && stats.saved >= size / 4) {
+                if (
+                  faults &&
+                  !stats.outageAt &&
+                  stats.saved >= (size * faultPercent) / 100
+                ) {
                   stats.outageAt = stats.saved;
-                  await window.interruptRelay();
+                  stats.outageMs = stats.lastWrite;
+                  if (!slowBps) await window.interruptRelay();
                 }
+                // Buffered bytes can keep arriving for several MiB after a
+                // WebSocket closes. Measure useful progress beyond that tail.
+                if (
+                  stats.outageAt &&
+                  !stats.nextEightMiBMs &&
+                  stats.saved >= stats.outageAt + 8 * 1024 * 1024
+                )
+                  stats.nextEightMiBMs = stats.lastWrite - stats.outageMs;
               },
               async close() {
                 await writer.close();
@@ -222,7 +315,7 @@ async function installWriter(
         };
       };
     },
-    { size, faults, earlyRetry },
+    options,
   );
 }
 
@@ -251,7 +344,7 @@ test("large single file streams to disk over Tailcat with optional interruptions
   const mode = process.env.TAILSHARE_LARGE;
   test.skip(
     info.project.name !== "mobile-chrome" ||
-      !["baseline", "receiver", "sender"].includes(mode ?? ""),
+      !["baseline", "receiver", "sender", "slow"].includes(mode ?? ""),
     "Opt-in loopback test with a desktop sender and mobile receiver.",
   );
   test.setTimeout(30 * 60_000);
@@ -260,19 +353,40 @@ test("large single file streams to disk over Tailcat with optional interruptions
     Number.isSafeInteger(size) && size >= block && size <= 1_000_000_000,
   ).toBe(true);
   const faults = mode !== "baseline";
+  const slowBps =
+    mode === "slow" ? Number(process.env.TAILSHARE_SLOW_BPS ?? 1536) : 0;
+  if (mode === "slow")
+    expect(
+      Number.isInteger(slowBps) && slowBps >= 640 && slowBps <= 65536,
+    ).toBe(true);
+  const severStream =
+    faults && !slowBps && process.env.TAILSHARE_SINGLE_FAULT !== "1";
+  const faultPercent = Number(process.env.TAILSHARE_FAULT_PERCENT ?? 25);
+  expect(
+    Number.isInteger(faultPercent) &&
+      faultPercent > 0 &&
+      faultPercent <= (severStream ? 50 : 95),
+  ).toBe(true);
   const outageSeconds = Number(process.env.TAILSHARE_OUTAGE_SECONDS ?? 8);
   expect(
     Number.isInteger(outageSeconds) &&
       outageSeconds >= 1 &&
       outageSeconds <= 120,
   ).toBe(true);
-  const earlyRetry = faults ? process.env.TAILSHARE_EARLY_RETRY : undefined;
+  const earlyRetry = process.env.TAILSHARE_EARLY_RETRY;
+  const minimumKiB = Number(process.env.TAILSHARE_MIN_PROGRESS_KIB ?? 10);
+  expect(
+    Number.isInteger(minimumKiB) && minimumKiB > 0 && minimumKiB <= 64,
+  ).toBe(true);
   if (
     earlyRetry !== undefined &&
     earlyRetry !== "read" &&
-    earlyRetry !== "chunk"
+    earlyRetry !== "chunk" &&
+    earlyRetry !== "adaptive"
   )
-    throw new Error("Choose read or chunk for TAILSHARE_EARLY_RETRY.");
+    throw new Error(
+      "Choose read, chunk or adaptive for TAILSHARE_EARLY_RETRY.",
+    );
   const file = info.outputPath("fixture.bin");
   const relay = spawn(
     "go",
@@ -353,7 +467,15 @@ test("large single file streams to disk over Tailcat with optional interruptions
       interrupted = Number(response.split(" ")[1]);
       console.log("Interrupted relay sockets", interrupted);
     });
-    await installWriter(receiver, size, faults, earlyRetry);
+    await installWriter(receiver, {
+      size,
+      faults,
+      earlyRetry,
+      severStream,
+      slowBps,
+      faultPercent,
+      minimumKiB,
+    });
     await sender.getByLabel("Link & key expiry").selectOption("uses");
     await sender
       .getByRole("button", { name: "Create share link", exact: true })
@@ -414,7 +536,10 @@ test("large single file streams to disk over Tailcat with optional interruptions
     const checks = await sender.evaluate(() => window.prefixChecks);
     const result = {
       mode,
-      outageSeconds: faults ? outageSeconds : 0,
+      severStream,
+      outageSeconds: faults && !slowBps ? outageSeconds : 0,
+      slowBps,
+      minimumKiB: earlyRetry === "adaptive" ? minimumKiB : undefined,
       earlyRetry: earlyRetry ?? "off",
       seconds,
       ...stats,
@@ -430,16 +555,23 @@ test("large single file streams to disk over Tailcat with optional interruptions
     expect(stats.requests[0].offset).toBe(0);
     for (const { offset, saved } of stats.requests) expect(offset).toBe(saved);
     if (faults) {
-      expect(interrupted).toBeGreaterThan(0);
+      if (slowBps) expect(stats.pacedBytes).toBeGreaterThanOrEqual(65536);
+      else expect(interrupted).toBeGreaterThan(0);
+      if (size >= stats.outageAt + 8 * 1024 * 1024)
+        expect(stats.nextEightMiBMs).toBeGreaterThan(0);
+    }
+    if (severStream) {
       expect(stats.severedAt).toBeGreaterThanOrEqual(size * 0.75);
       expect(checks.some((check) => check.offset >= stats.severedAt)).toBe(
         true,
       );
     }
+    if (!faults) expect(stats.dials).toHaveLength(0);
     if (stats.earlyRetries) {
       expect(stats.earlyRetries).toBe(1);
+      expect(stats.requests.length).toBeGreaterThan(1);
       expect(stats.requests[1].offset).toBeGreaterThanOrEqual(stats.outageAt);
-      expect(stats.requests[1].offset).toBeLessThan(stats.severedAt);
+      expect(stats.requests[1].offset).toBeLessThan(stats.severedAt || size);
     }
     await expect(sender.getByText("1 / 1", { exact: true })).toBeVisible();
     await expect(
@@ -462,6 +594,10 @@ test("large single file streams to disk over Tailcat with optional interruptions
       return hashes;
     }, block);
     expect(output).toEqual(hashes);
+    await writeFile(
+      info.outputPath("large-file.json"),
+      JSON.stringify({ ...result, verified: true }, null, 2),
+    );
   } finally {
     clearInterval(timer);
     relay.stdin.end();

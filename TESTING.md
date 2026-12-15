@@ -240,3 +240,65 @@ TAILSHARE_LARGE=receiver TAILSHARE_EARLY_RETRY=chunk TAILSHARE_OUTAGE_SECONDS=30
 ```
 
 These are controlled fault injections on one host. The tests do not measure Android's native storage provider, physical radios, Wi-Fi handoff, OS suspension or congestion on a public relay. A 30 s deadline can reset a very slow but usable link, and every resume requires the sender to re-read and hash the already-received portion. Review slow-link behavior before adopting a shorter deadline.
+
+## Adaptive recovery experiment (2026-12-14)
+
+This follow-up isolates a **single** relay interruption. The earlier 75% forced break is disabled. The primary measurement is the time from closing the relay connection until the next 8 MiB has reached the file writer, including the outage itself. About 4 MB of buffered data sometimes arrived after the connection closed. A single new write could therefore give a misleadingly short recovery time.
+
+Each run started with a new share, two fresh Chromium profiles and a private loopback relay. Some runs overlapped on the same Linux host. The file contents were generated separately, and transport retries and buffering varied between runs. Equal outage schedules do not guarantee equal packet delivery. Compare the range and frequency of long waits as well as the median. The [individual measurements](docs/recovery-results.csv) include only verified outputs, with no invitations, file contents or device identifiers.
+
+### Policies under test
+
+- **Current** leaves the app's two-minute deadline between complete chunks intact.
+- **Fixed** triggers a reconnect after 30 seconds without a complete 64 KiB chunk while awaiting data.
+- **Adaptive** starts with that same 30-second deadline. It defers the retry if at least 10 KiB arrived in approximately the last 15 seconds and a fragment arrived within five seconds. The second variant lowers the threshold to 8 KiB, the amount needed every 15 seconds to deliver a 64 KiB chunk in 120 seconds. Fragment counts use one-second buckets.
+- Each experimental rule acts only on the first stream. Normal application timeouts, retry delays, resume credentials, expiry and verification still apply. No experimental policy is enabled in the app.
+
+### Repeated 32 MiB trials
+
+All 55 transfers in this follow-up passed file verification, independent disk readback, offset and share-use checks. The 32 outage trials below each interrupted one endpoint for eight seconds at 25%. Each row includes four sender outages and four receiver outages.
+
+| Policy | Median to next 8 MiB | Longest | Over 60 s | Early retries |
+| --- | ---: | ---: | ---: | ---: |
+| Current | 94.4 s | 108.8 s | 5 of 8 | 0 |
+| Fixed 30 s | 28.2 s | 32.8 s | 0 of 8 | 4 |
+| Adaptive, 10 KiB | 22.7 s | 32.8 s | 0 of 8 | 3 |
+| Adaptive, 8 KiB | 32.7 s | 33.1 s | 0 of 8 | 6 |
+
+Neither adaptive guard deferred a retry in these outage trials. Both effectively used the fixed timer here. The spread across the three experimental medians reflects different stream behavior and is insufficient to rank the thresholds. The consistent finding was fewer long waits. Eight additional healthy transfers, two per policy, completed without a reconnect in 6.5–7.7 s.
+
+### 1 GB receiver outages
+
+The table gives seconds to write the next 8 MiB, then seconds to finish the entire download in parentheses. Each cell is one trial. The adaptive tests here used the 10 KiB threshold.
+
+| Outage and progress | Current | Experimental | Early retry fired |
+| --- | ---: | ---: | --- |
+| 8 s at 25%, fixed timer | 14.5 (172.2) | 13.3 (167.0) | No |
+| 8 s at 25%, adaptive | 21.7 (191.3) | 29.8 (198.8) | No |
+| 30 s at 25%, adaptive | 51.7 (219.0) | 35.4 (196.4) | Yes |
+| 30 s at 80%, adaptive | 134.7 (307.7) | 44.1 (219.2) | Yes |
+
+Both short-outage pairs recovered without an application reconnect, so differences there reflect run-to-run variability. The largest gain came late in the download. Both policies reopened the stream at exactly 804,192,256 bytes. The sender took 11.4–12.0 s to recheck those bytes in both cases. The experimental timer saved about 90 s by starting recovery sooner.
+
+### Slow delivery without a relay outage
+
+Seven 16 MiB trials paced receiver reads in fragments of up to 1 KiB while the writer crossed two 64 KiB chunks starting at 25%. The test slowed the flow from the worker to the page. It did not throttle a physical network. The amount already buffered at the trigger varied, so the CSV records how many bytes were actually paced.
+
+- At 1,536 bytes/s the fixed timer caused an unnecessary reconnect. Total time was 121.2 s, compared with 89.2 s for current behavior and 88.1–88.3 s for the adaptive variants. Both adaptive rules deferred the early retry.
+- At 640 bytes/s the 10 KiB threshold interrupted a progressing chunk. The 8 KiB threshold deferred and let that chunk finish. Both the current and 8 KiB trials later had a normal reconnect after leaving the paced section. The 10 KiB run had substantially fewer bytes subject to pacing. These three runs are useful for observing retry decisions but unsuitable for comparing completion times.
+
+The 8 KiB guard warrants further device testing. It was the only experimental setting tested at both rates that avoided early retries at both. Only the 10 KiB adaptive setting was tested at 1 GB. Neither setting has been evaluated on a physical Android phone, over public-relay congestion, or across repeated stalls within the same file.
+
+### Repeating the comparison
+
+Use the same build prerequisites as the large-file test above. The dedicated Playwright configuration lets each run use its own local test relay without a separate Vite server. The following Bash example repeats one group of trials. Set a different output directory for each group to keep earlier measurements.
+
+```sh
+TAILSHARE_SINGLE_FAULT=1 TAILSHARE_LARGE=receiver TAILSHARE_LARGE_BYTES=33554432 \
+  TAILSHARE_OUTAGE_SECONDS=8 TAILSHARE_EARLY_RETRY=adaptive \
+  node_modules/.bin/playwright test --config=playwright.recovery.config.ts \
+  --repeat-each=4 --output=test-results/recovery-example
+node scripts/recovery-results.mjs test-results/recovery-example
+```
+
+Omit `TAILSHARE_EARLY_RETRY` for current behavior, use `chunk` for the fixed timer or add `TAILSHARE_MIN_PROGRESS_KIB=8` for the lower adaptive threshold. Use `TAILSHARE_LARGE=sender` to interrupt the sender and `baseline` to keep the connection healthy. For the large runs use 1,000,000,000 bytes, `TAILSHARE_FAULT_PERCENT=25` or `80`, and an 8- or 30-second receiver outage. For slow delivery use `TAILSHARE_LARGE=slow`, 16,777,216 bytes and `TAILSHARE_SLOW_BPS=1536` or `640`. The CSV exporter accepts several completed run directories as arguments.
