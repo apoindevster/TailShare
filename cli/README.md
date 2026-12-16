@@ -88,6 +88,12 @@ The setting applies to new links and to links retrieved for existing shares. Reo
 
 The TUI uses Bubble Tea, Bubbles, Huh and Lip Gloss. Use an 80×24 or larger UTF-8 terminal for best results. Compact mode supports 54×20.
 
+### Filter the current directory
+
+Press **/** and type part of a file or folder name. Matches update as you type, ignoring case. For example, `/trip 2026` finds `Trip 2026/` and `Trip 2026.jpg`. Use **↑/↓** to move through matches and **Enter** to keep the filter and return to navigation. Then use **Space** to toggle a selection or **Enter** to open a folder.
+
+Press **/** again to edit the filter or **Esc** to clear it. Changing directories also clears the filter. Selections stay checked even when hidden by a filter. **.** in navigation mode selects the entire current folder, including files outside the filter.
+
 ## Scriptable commands
 
 ```sh

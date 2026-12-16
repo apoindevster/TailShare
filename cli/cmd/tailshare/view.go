@@ -210,8 +210,25 @@ func (m *model) body(w, h int) (string, string) {
 		}
 		return strings.Join(lines, "\n"), "↑↓ Scroll|1 Shares|q Detach"
 	case "pick":
-		lines := []string{hot.Render("New live share  /  1 of 3"), cut(clean(m.dir), w)}
-		start, end := window(m.cursor, len(m.choices), max(1, h-6))
+		title := hot.Render("New live share  /  1 of 3")
+		keys := "↑↓ Move|←→ Browse|/ Filter|Space Toggle|c Next|Esc Back"
+		if w < 66 {
+			keys = "↑↓ Move|←→ Open|/ Filter|Space Mark|c Next"
+		}
+		lines := []string{title, cut(clean(m.dir), w)}
+		if m.hasFilter() {
+			count := fmt.Sprintf("%d of %d", len(m.choices), len(m.dirEntries))
+			lines[0] = pair(title, dim.Render(count), w)
+			lines = append(lines, cut(m.filter.View(), w))
+			keys = "↑↓ Move|←→ Browse|/ Edit|Space Toggle|c Next|Esc Clear"
+			if w < 64 {
+				keys = "/ Edit|Space Mark|c Next|Esc Clear"
+			}
+			if m.filter.Focused() {
+				keys = "↑↓ Move|Enter Apply|Esc Clear"
+			}
+		}
+		start, end := window(m.cursor, len(m.choices), max(1, h-len(lines)-2))
 		for i := start; i < end; i++ {
 			mark := "[ ] "
 			if slices.Contains(m.selected, filepath.Join(m.dir, m.choices[i])) {
@@ -224,10 +241,14 @@ func (m *model) body(w, h int) (string, string) {
 			lines = append(lines, row)
 		}
 		if len(m.choices) == 0 {
-			lines = append(lines, "No visible files.")
+			empty := "No visible files."
+			if m.filter.Value() != "" {
+				empty = "No matching files or folders."
+			}
+			lines = append(lines, dim.Render(empty))
 		}
 		lines = append(lines, bright.Render(fmt.Sprintf("%d selected", len(m.selected))), warn.Render("New and edited files will be shared automatically."))
-		return strings.Join(lines, "\n"), "↑↓ Move|←→ Browse|Space Toggle|. This folder|c Continue|Esc Back"
+		return strings.Join(lines, "\n"), keys
 	case "review":
 		lines := []string{hot.Render("Review sources  /  2 of 3"), warn.Render("Includes future additions and edits."), dim.Render("Hidden files and links are excluded."), ""}
 		sources := m.reviewLines()
@@ -298,6 +319,15 @@ func (m *model) View() tea.View {
 	header := banner + "\n" + pair(strings.Join(tabs, " "), bright.Render("n New share"), w) + "\n" + dim.Render(strings.Repeat("─", w))
 	body, keys := m.body(w, h)
 	notice := m.notice
+	if notice == "" && m.screen == "pick" {
+		if m.filter.Focused() {
+			notice = "Type part of a name. Spaces are included."
+		} else if m.hasFilter() {
+			notice = "Selections persist · . Select the entire folder"
+		} else {
+			notice = ". Select this entire folder · Esc Back"
+		}
+	}
 	if notice == "" {
 		notice = "Detaching leaves the daemon running."
 	}

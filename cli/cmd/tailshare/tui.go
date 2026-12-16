@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"charm.land/bubbles/v2/progress"
+	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/huh/v2"
 	"github.com/apoindevster/TailShare/cli/internal/share"
@@ -30,7 +31,9 @@ type model struct {
 	currentID, confirm, confirmID string
 	serviceStatus                 string
 	dir                           string
+	dirEntries                    []string
 	choices                       []string
+	filter                        textinput.Model
 	selected                      []string
 	cursor                        int
 	form                          *huh.Form
@@ -63,7 +66,17 @@ func newUI(paths share.Paths) *model {
 	bar.Full = '█'
 	bar.Empty = '░'
 	bar.EmptyColor = lineColor
-	return &model{paths: paths, w: 80, h: 24, screen: "shares", bar: bar}
+	filter := textinput.New()
+	filter.Prompt = "/ "
+	filter.Placeholder = "Filter files and folders"
+	filter.CharLimit = 255
+	filter.SetWidth(80 - 7)
+	styles := filter.Styles()
+	styles.Focused.Prompt, styles.Blurred.Prompt = hot, hot
+	styles.Focused.Placeholder, styles.Blurred.Text = dim, bright
+	styles.Cursor.Color, styles.Cursor.Blink = cyan, false
+	filter.SetStyles(styles)
+	return &model{paths: paths, w: 80, h: 24, screen: "shares", bar: bar, filter: filter}
 }
 func statusCmd() tea.Msg {
 	s, err := service([]string{"status"})
@@ -105,6 +118,9 @@ func (m *model) control(action string) tea.Cmd {
 }
 func (m *model) readDir(path string) tea.Cmd {
 	m.dir = path
+	m.filter.Blur()
+	m.filter.Reset()
+	m.dirEntries = nil
 	m.choices = nil
 	m.cursor = 0
 	return func() tea.Msg {
@@ -123,6 +139,33 @@ func (m *model) readDir(path string) tea.Cmd {
 		return d
 	}
 }
+
+// Keep the selection in absolute paths. The filter only changes the rows
+// available for navigation, including when a directory read finishes late.
+func (m *model) filterChoices() {
+	var current string
+	if len(m.choices) > 0 {
+		current = m.choices[m.cursor]
+	}
+	m.choices = m.dirEntries
+	if query := strings.ToLower(m.filter.Value()); query != "" {
+		m.choices = nil
+		for _, name := range m.dirEntries {
+			if strings.Contains(strings.ToLower(name), query) {
+				m.choices = append(m.choices, name)
+			}
+		}
+	}
+	m.cursor = 0
+	if current != "" {
+		m.cursor = max(0, slices.Index(m.choices, current))
+	}
+}
+
+func (m *model) hasFilter() bool {
+	return m.filter.Focused() || m.filter.Value() != ""
+}
+
 func (m *model) policy(create bool) tea.Cmd {
 	m.screen = "form"
 	m.creating = create
@@ -175,6 +218,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.w = v.Width
 		m.h = v.Height
+		m.filter.SetWidth(max(1, m.w-7))
+		m.filter.SetCursor(m.filter.Position())
 		if m.form != nil {
 			m.form = m.form.WithWidth(max(30, m.w-6)).WithHeight(max(8, m.h-10))
 		}
@@ -257,7 +302,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case directory:
 		if m.screen == "pick" && m.dir == v.path {
-			m.choices = v.files
+			m.dirEntries = v.files
+			m.filterChoices()
 			if v.err != nil {
 				m.notice = "Cannot read directory."
 			}
@@ -270,6 +316,26 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.busy {
 			return m, nil
+		}
+		if m.screen == "pick" && m.hasFilter() {
+			if k == "esc" {
+				m.filter.Blur()
+				m.filter.Reset()
+				m.filterChoices()
+				m.notice = ""
+				return m, nil
+			}
+			if m.filter.Focused() {
+				switch k {
+				case "enter":
+					m.filter.Blur()
+					return m, nil
+				case "up", "down":
+					return m, m.key(k)
+				}
+				// Send printable shortcuts, spaces and editing keys to the input.
+				break
+			}
 		}
 		if k == "esc" {
 			was := m.screen
@@ -291,6 +357,15 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.notice = ""
 			return m, m.key(k)
 		}
+	}
+	if m.screen == "pick" && m.filter.Focused() {
+		before := m.filter.Value()
+		var cmd tea.Cmd
+		m.filter, cmd = m.filter.Update(msg)
+		if m.filter.Value() != before {
+			m.filterChoices()
+		}
+		return m, cmd
 	}
 	if m.screen == "form" && m.form != nil && !m.busy {
 		next, cmd := m.form.Update(msg)
@@ -347,6 +422,9 @@ func (m *model) key(k string) tea.Cmd {
 			choice = m.choices[m.cursor]
 		}
 		switch k {
+		case "/":
+			m.filter.CursorEnd()
+			return m.filter.Focus()
 		case "up", "k":
 			m.cursor = max(0, m.cursor-1)
 		case "down", "j":

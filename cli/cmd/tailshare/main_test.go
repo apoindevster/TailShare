@@ -80,7 +80,7 @@ func TestManagerNavigation(t *testing.T) {
 	m := newUI(share.Paths{})
 	m.online = true
 	m.key("n")
-	m.choices = []string{"Album/", "track.bin"}
+	m.Update(directory{path: m.dir, files: []string{"Album/", "track.bin"}})
 	m.key("space")
 	m.key("down")
 	m.key("space")
