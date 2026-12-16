@@ -51,10 +51,10 @@ Stop sharing or timed expiry marks active uploads **Interrupted**. A recipient d
 
 ## Share from Linux without an open browser
 
-From a checkout on Linux, install the standalone Go command. Place your Go binary directory on `PATH` first.
+Install the [latest Linux release](https://github.com/apoindevster/TailShare/releases/latest) with Go or download the archive for your CPU. Make sure your Go binary directory is on `PATH`.
 
 ```sh
-(cd cli && go install -trimpath ./cmd/tailshare)
+go install -trimpath github.com/apoindevster/TailShare/cli/cmd/tailshare@latest
 tailshare service install
 tailshare service enable --now
 tailshare tui

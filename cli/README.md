@@ -6,25 +6,22 @@ This creates a new invitation. It cannot take over an existing browser session. 
 
 ## Install
 
-Use Linux 5.6 or later with the `openat2` system call available. The optional user service requires systemd. For development, use Go 1.27.5 or a Go installation with automatic toolchain downloads. From the repository root, run
+Use Linux 5.6 or later with the `openat2` system call available. The optional user service requires systemd. Install the latest release with Go 1.27.5 or a Go installation with automatic toolchain downloads.
 
 ```sh
-cd cli
-go install -trimpath ./cmd/tailshare
+go install -trimpath github.com/apoindevster/TailShare/cli/cmd/tailshare@latest
 bin=$(go env GOBIN)
 export PATH="${bin:-$(go env GOPATH)/bin}:$PATH"
 tailshare --help
 ```
 
-Once the module is available on the main branch, you can also install it from outside a checkout.
+Go installs into `GOBIN` when set and otherwise the first `GOPATH` entry's `bin` directory. For a specific release, replace `@latest` with a version such as `@v0.1.0`. For the development version use `@main`, or run the following from the root of a local checkout.
 
 ```sh
-go install -trimpath github.com/apoindevster/TailShare/cli/cmd/tailshare@main
+(cd cli && go install -trimpath ./cmd/tailshare)
 ```
 
-For a tagged version such as `cli/vX.Y.Z`, use `@vX.Y.Z`. Go installs into `GOBIN` when set and otherwise the first `GOPATH` entry's `bin` directory.
-
-The **Linux sender** workflow also builds `tailshare-linux-amd64.tar.gz` and `tailshare-linux-arm64.tar.gz`. Download the workflow artifact for a trusted commit, extract the artifact, and run `sha256sum -c SHA256SUMS` in the directory containing both archives. Extract the archive for your CPU and install its `tailshare` executable into a stable directory on your PATH, for example `$HOME/.local/bin`. The archives include this guide and third-party licenses.
+For a prebuilt binary, download `SHA256SUMS` and the matching archive from [GitHub Releases](https://github.com/apoindevster/TailShare/releases/latest). Choose `tailshare-linux-amd64.tar.gz` for x86-64 or `tailshare-linux-arm64.tar.gz` for ARM64. In the download directory run `sha256sum --check --ignore-missing SHA256SUMS` and confirm the archive is listed as OK. Extract it and install the `tailshare` executable into a stable directory on your PATH, for example `$HOME/.local/bin`. The archives include this guide and third-party licenses.
 
 ## Start and stop
 
