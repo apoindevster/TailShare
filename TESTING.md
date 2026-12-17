@@ -1,5 +1,19 @@
 # Verification record
 
+## Dependency refresh (2026-12-17)
+
+Local checks used Node.js 26.15.1, npm 11.21.3, Go 1.27.5 and Tailcat v0.8.0. The development server initialized the WASM engine in Chromium. A clean npm install, type check, 184 unit tests, the production build and bundle verification passed. The default Playwright run passed 61 tests across five profiles and skipped 59 conditional cases. Public relay tests were left off.
+
+- On a private loopback relay, the native sender and the browser passed with both sides updated. The same test passed with the sender from `cli/v0.2.0` and the updated website, and with the updated sender and the website built from that tag.
+- A 64 MiB browser transfer to the emulated Pixel 7 survived a five-second relay outage at 16 MiB. After a separate stream interruption at 48 MiB it resumed at that offset, retained one visit and passed independent SHA-256 readback. Reproduce this with the command below after building the site and installing Playwright's Chromium.
+- Both Go modules passed race tests on Linux. All six CLI targets passed cross-platform vet, packaging and checksum checks. Native macOS and Windows execution and the updated GitHub Actions still require CI.
+- `npm audit` and `govulncheck` for the Linux CLI and production WASM reported no known vulnerabilities. Gitleaks found no leaks in tracked source, the bundle or extracted WASM strings. Both workflows passed actionlint.
+
+```sh
+TAILSHARE_LARGE=receiver TAILSHARE_LARGE_BYTES=67108864 TAILSHARE_OUTAGE_SECONDS=5 \
+  npm run test:e2e -- tests/e2e/large-file.spec.ts --project=mobile-chrome
+```
+
 ## Sender review and performance (2026-12-16)
 
 The review reproduced and fixed three failures. `tailshare transfers` requested an unsupported daemon action. Closing an SSH window could leave its TUI polling on a shared connection. A resize before the shell request could block the session. The service command now rejects unknown actions before calling a platform handler. The sender checks visit eligibility before walking a directory and again when admitting a recipient.

@@ -14,7 +14,7 @@ Browser Tailcat currently carries encrypted traffic through public DERP relays. 
 
 ## Run locally
 
-Use Node 22.12+ (Node 24 recommended), npm 10+, and Go 1.27.5+. A Go installation supporting automatic toolchain downloads will obtain the version declared in `transport/go.mod`.
+Use Node.js 26.15.1 LTS, npm 10+ and Go 1.27.5. Run `nvm install` from the repository root to install and select the version in `.nvmrc`. On subsequent visits, run `nvm use`. The Go toolchain can automatically download the version declared in `transport/go.mod`.
 
 ```sh
 npm ci
@@ -22,7 +22,7 @@ npm run build:wasm
 npm run dev
 ```
 
-Open the URL printed by Vite. The first WASM build downloads the pinned Go dependencies. The browser prepares approximately 6.3 MiB of compressed WASM after file selection or when joining a share. Preparing the engine loads static assets only; it does not contact a peer or publish a share.
+Open the URL printed by Vite. The first WASM build downloads the pinned Go dependencies. The browser prepares approximately 6.4 MiB of compressed WASM after file selection or when joining a share. Preparing the engine loads static assets only; it does not contact a peer or publish a share.
 
 ```sh
 npm run build      # WASM + type checking + static production build
@@ -95,7 +95,7 @@ Replace `./shared` with the directory to share. `:ro` makes the server read-only
 
 This connects to the CLI's **SFTP file service on Tailcat port 22**, entirely inside the browser's WASM runtime. Plain `tailcat serve` with no `files` service is a byte pipe and cannot provide a directory listing. The Receive files flow never uploads, deletes, or edits remote files, even if the CLI serves a writable directory. To send into a `tailcat recv` inbox, use the Send files flow below. SSH services requiring login keys/passwords, custom relays, and `--full-address` addresses are not supported. Use the default public relay map and keep the default `--psk=true`; addresses without that protection are rejected.
 
-CLI compatibility is tested against the same pinned Tailcat revision as the WASM transport: `e00cdde6ff787f801361ff85ed085775c775d4c5`. See upstream's [file-service usage](https://github.com/tailscale/tailcat/tree/e00cdde6ff787f801361ff85ed085775c775d4c5#send-and-receive-files).
+The CLI compatibility tests, WASM transport and native sender all use Tailcat v0.8.0. See upstream's [file-service usage](https://github.com/tailscale/tailcat/tree/v0.8.0#send-and-receive-files).
 
 CLI browsing loads only the current folder, in pages of at most 128 entries. **There is no 10,000-entry limit on a CLI directory or the entire served tree.** The root appears without scanning its subdirectories; open a folder to request its contents. **Next page** requests another batch, **Previous page** revisits earlier batches, and **Refresh folder** restarts the current listing. Four pages are cached; older pages are reread from the beginning when needed. Names are sorted within each page, not across the whole directory. Keep the directory stable while paging; this is a live listing, not an immutable snapshot.
 
@@ -126,7 +126,7 @@ In TailShare, choose **Send files**, set **Send to** to **Tailcat CLI · receive
 | ZIP archive | `tailcat recv --key=new ./inbox` | One streaming, uncompressed ZIP preserves original file names, paths, and available empty folders. The inbox assigns the archive a unique name. ZIP output is limited to below 4 GB including overhead. |
 | Folder tree | `tailcat recv --key=new --accept-dirs ./inbox` | Selected files and available empty folders go into a fresh `TailShare-…` directory. Relative paths are preserved. |
 
-The default flat inbox prevents senders from listing/reading existing files or probing for name collisions. `--accept-dirs` also permits directory creation and stat calls, exposing some information about existing directory paths to key holders. TailShare never lists or reads the receiver's inbox. It creates a new random parent folder for tree uploads and requests exclusive creation for files; it never truncates, deletes, renames, or overwrites existing remote files. If the recipient omits `--accept-dirs`, folder-tree mode fails with guidance to use that flag or choose ZIP. See the pinned CLI's [receive-command help](https://github.com/tailscale/tailcat/blob/e00cdde6ff787f801361ff85ed085775c775d4c5/cmd/tailcat/tailcat.go).
+The default flat inbox prevents senders from listing/reading existing files or probing for name collisions. `--accept-dirs` also permits directory creation and stat calls, exposing some information about existing directory paths to key holders. TailShare never lists or reads the receiver's inbox. It creates a new random parent folder for tree uploads and requests exclusive creation for files; it never truncates, deletes, renames, or overwrites existing remote files. If the recipient omits `--accept-dirs`, folder-tree mode fails with guidance to use that flag or choose ZIP. See the pinned CLI's [receive-command help](https://github.com/tailscale/tailcat/blob/v0.8.0/cmd/tailcat/tailcat.go).
 
 Uploads use bounded 256 KiB batches, pipelining at most eight 32 KiB SFTP requests; the receiving-browser 256 MiB memory limit does not apply to sending. Separate files and folder trees are not limited to the ZIP maximum, but browser access to the source, available receiver disk space, and connection continuity still matter. The selection has the usual 10,000-entry and path limits. Directory-input fallbacks may omit empty folders. Long file names may need shortening because the flat CLI adds a suffix.
 
@@ -202,12 +202,13 @@ npm audit
 
 Browser profiles are desktop Chromium, Firefox, WebKit, and mobile Chrome/Safari emulations. Emulation is not physical-phone certification. Network tests require access to `tailcat.dev` and its `tc301a`–`tc304a.ipn.dev` HTTPS/WSS endpoints. They test nested directory browsing, individual downloads, ZIP contents, binary/empty files, fragment removal, credential non-disclosure in HTTP requests, and revocation. Test artifacts can contain **ephemeral synthetic-test** invitations; do not run these tests with personal files.
 
-Go dependency scanning (build the scanner with a toolchain at least as new as the project):
+Use the project’s Go toolchain for both the scanner and the packages it loads. From the repository root, run
 
 ```sh
-GOTOOLCHAIN=go1.27.5 go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
-cd transport
-GOOS=js GOARCH=wasm govulncheck -tags="$(cat build-tags.txt),ts_omit_exec,ts_omit_ssh,ts_omit_sftp" ./...
+export PATH="$(cd transport && go env GOROOT)/bin:$PATH"
+go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+(cd cli && govulncheck ./...)
+(cd transport && GOOS=js GOARCH=wasm govulncheck -tags="$(cat build-tags.txt),ts_omit_exec,ts_omit_ssh,ts_omit_sftp" ./...)
 ```
 
 ## Architecture
@@ -225,7 +226,7 @@ The [native sender](cli/) is a separate Go module. Its [workflow](.github/workfl
 - `src/lib/download.ts`: bounded memory sinks, native disk writers, streaming ZIP.
 - `src/App.tsx`: sender/recipient workflows and responsive console UI.
 
-Tailcat is pinned to commit `e00cdde6ff787f801361ff85ed085775c775d4c5` (2026-11-05), including its WireGuard preshared-key address capability. Upstream build tags omit unused features; local tags additionally omit command execution and Tailcat's SSH/SFTP servers. An SSH/SFTP client is compiled into WASM for CLI receiving and explicit uploads. The matching Go runtime and compressed WASM receive a shared content version during the build. The compiled app requests that exact pair; `npm run check:dist` verifies its hash. Generated names and build metadata remain ignored by Git. See `SECURITY.md`, `TESTING.md`, and `THIRD_PARTY_NOTICES.md`.
+Both Go modules pin [Tailcat v0.8.0](https://github.com/tailscale/tailcat/releases/tag/v0.8.0), which supports WireGuard preshared-key addresses. Upstream build tags omit unused features; local tags additionally omit command execution and Tailcat's SSH/SFTP servers. An SSH/SFTP client is compiled into WASM for CLI receiving and explicit uploads. The matching Go runtime and compressed WASM receive a shared content version during the build. The compiled app requests that exact pair; `npm run check:dist` verifies its hash. Generated names and build metadata remain ignored by Git. See `SECURITY.md`, `TESTING.md`, and `THIRD_PARTY_NOTICES.md`.
 
 ## Before your first public commit
 
@@ -285,7 +286,7 @@ Use these project settings:
 | Root directory | Repository root (leave blank) |
 | Build command | `npm ci && npm test && npm run build && npm run check:dist` |
 | Build output directory | `dist` |
-| `NODE_VERSION` | `24.19.0` (also recorded in `.node-version`) |
+| `NODE_VERSION` | `26.15.1` (match `.node-version` and `.nvmrc`) |
 | `GO_VERSION` | `1.27.5` (match `transport/go.mod`) |
 | `SKIP_DEPENDENCY_INSTALL` | `true` (the build command runs `npm ci`) |
 
