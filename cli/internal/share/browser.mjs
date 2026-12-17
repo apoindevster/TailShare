@@ -4,9 +4,9 @@ import { unzipSync } from "fflate";
 import { readFile, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import assert from "node:assert/strict";
-const [origin, spki, key, dir, link] = JSON.parse(
-  await readFile("/dev/stdin", "utf8"),
-);
+import { text } from "node:stream/consumers";
+import { randomBytes } from "node:crypto";
+const [origin, spki, key, dir, link] = JSON.parse(await text(process.stdin));
 const browser = await chromium.launch({
   args: ["--ignore-certificate-errors-spki-list=" + spki],
 });
@@ -62,13 +62,17 @@ try {
   assert.equal(await page.getByText(/Keep both browsers open/).count(), 0);
   const download = async (name) => {
     const saved = page.waitForEvent("download", { timeout: 30000 });
+    const start = performance.now();
     await click("Download " + name);
     const file = await saved;
+    const path = await file.path();
+    const elapsed = performance.now() - start;
     assert.equal(file.suggestedFilename(), name);
-    assert.deepEqual(
-      await readFile(await file.path()),
-      await readFile(join(dir, name)),
+    assert.ok(
+      (await readFile(path)).equals(await readFile(join(dir, name))),
+      "downloaded bytes differ",
     );
+    return elapsed;
   };
   step = "resume";
   await download("track.bin");
@@ -96,6 +100,16 @@ try {
   await page
     .getByText("notes.txt", { exact: true })
     .waitFor({ state: "hidden" });
+  if (process.env.TAILSHARE_BROWSER_PERF === "1") {
+    step = "timed browser downloads";
+    const name = "perf.bin";
+    await writeFile(join(dir, name), randomBytes(32 * 1024 * 1024));
+    await click("Refresh file list");
+    await page.getByText(name, { exact: true }).waitFor();
+    const times = [];
+    for (let i = 0; i < 3; i++) times.push(await download(name));
+    console.log(JSON.stringify(times));
+  }
   step = "link confirmation";
   await click("Disconnect");
   assert.equal(new URL(link).origin, origin);

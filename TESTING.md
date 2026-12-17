@@ -1,5 +1,50 @@
 # Verification record
 
+## Sender review and performance (2026-12-16)
+
+The review reproduced and fixed three failures. `tailshare transfers` requested an unsupported daemon action. Closing an SSH window could leave its TUI polling on a shared connection. A resize before the shell request could block the session. The service command now rejects unknown actions before calling a platform handler. The sender checks visit eligibility before walking a directory and again when admitting a recipient.
+
+The Linux race suite passed five shuffled runs. A separate 25-run stress test covered resize bursts, rejected visits during a failed catalog refresh, and a stalled reader with three other active recipients. All three finished with the expected bytes. Pausing interrupted only the blocked transfer. The private-relay browser test also passed with the Go race detector enabled.
+
+A coverage run exposed a timing assumption in the file-change test. Overwriting with truncation can cause an early EOF before the final verification. Separate same-size overwrite and truncation tests both passed 50 runs under the race detector. Other cases cover the recipient limit, ticket replacement, malformed and short frames, empty files, chunk boundaries, resume at EOF, checksums, the 20-entry history, sorted file IDs, path depth, private directory protection and Unicode normalization.
+
+The local Go suite covered 61.7% of CLI statements and 81.9% of the share package on Linux, excluding the opt-in browser test. Module verification and `govulncheck` passed. The receiver's 184 unit tests, TypeScript check, Go transport tests and static bundle verification passed as well.
+
+### Local measurements
+
+These are medians of five Go benchmark runs on Linux AMD64 with a Ryzen 9 7950X, Go 1.27.5, `GOMAXPROCS=8` and a 500 ms target per sample. The baseline used the local cross-platform sender before this review. Allocations are cumulative bytes per operation, in decimal units. They do not measure peak memory use. [Run the benchmarks](cli/README.md#performance-checks).
+
+| Work per operation | Time before | Time after | Allocated before | Allocated after |
+| --- | ---: | ---: | ---: | ---: |
+| Filter and clear 10,000 names, repeated | 419 µs | 61 µs | 275 kB | 115 B |
+| Scan and encode 1,000 files | 6.56 ms | 5.62 ms | 2.20 MB | 1.49 MB |
+| Scan and encode 9,800 files | 68.4 ms | 57.5 ms | 25.6 MB | 20.1 MB |
+| Send 16 MiB | 9.21 ms | 7.92 ms | 19.0 MB | 112 kB |
+| Resume 16 MiB at 8 MiB | 8.48 ms | 7.60 ms | 9.53 MB | 97 kB |
+| Send 1 GiB | 728 ms | 686 ms | 1.21 GB | 2.25 MB |
+
+The first search after a directory load builds a normalized name cache. That search took 620 µs and allocated 439 kB for the 10,000-name fixture. Repeated searches reuse the cache. The directory test uses a warm filesystem, zero-byte files and three protected directories. The sender test reads sparse files, computes SHA-256, frames the data and records progress over a synchronous in-memory pipe. Resuming verifies the prefix before sending the remaining bytes. Reusing a frame per transfer removed most of the allocation cost.
+
+### Browser downloads
+
+Two comparisons ran in opposite order, with three 32 MiB downloads per version per comparison. Each used a native Linux sender, the production WASM receiver in Chromium's Pixel 7 profile and a private loopback TLS DERP relay. Timing ran from the download click through browser save completion. The test compared every saved byte against the random source outside the timing interval.
+
+With the previous frame writer the median was **7.33 MiB/s** (7.01–7.50). With the reusable frame it was **7.26 MiB/s** (6.34–7.53). The samples overlap and show no clear end-to-end speed improvement. This setup cannot measure performance on an Android handset, a public relay or a lossy connection.
+
+## Native senders and optional SSH management (2026-12-16)
+
+Use the [sender guide](cli/README.md#test-and-build) to reproduce the Linux checks. The native workflow runs on both AMD64 and ARM64 for each OS. Release publication waits for every matrix job.
+
+| Check | Local result |
+| --- | --- |
+| Portability | The executables and test packages cross-compiled for all six targets. Go vet passed for each. |
+| Linux | Race tests and the private relay browser test passed. OpenSSH connected to the packaged binary with a disposable key and a verified host fingerprint. The online daemon, picker, filter, PTY resizing and detachment worked. The daemon still answered after logout from the SSH manager. |
+| SSH boundaries | Tests exercise persistent host identity, key-file permissions, invalid allowlists, username and key rejection, password rejection, PTY requirements, command, SFTP and forwarding rejection, and terminal detachment. |
+| Windows emulation | Wine 11 ran the AMD64 command, TUI, drive, path, Unicode and catalog tests, including hidden files, hard links and parent junction substitution. Wine supplied broader ACLs than requested. The private state check rejected them. Native NTFS and Task Scheduler behavior need a Windows runner. |
+| Native-only checks | macOS and Windows runtime checks were added to CI and were not run on native hardware locally. CI checks LaunchAgent plist generation and Windows task registration and login policy. The Windows registration test requires `TAILSHARE_SERVICE_TEST=1` and removes its temporary task. |
+
+Before a desktop release, use a test account on each OS. Install the user service, enable it with `--now`, create a share and detach. Download after closing the terminal and again after logging out and back in. Verify protected folder access on macOS and battery operation on Windows. Check that stopping, restarting, disabling and uninstalling leave source files intact. Confirm the login behavior from an actual desktop session. A cross-build or CI service registration test cannot establish that behavior.
+
 ## Linux sender and live browser shares (2026-12-15)
 
 Local verification used Go 1.27.5, Node 24 and the repository's Playwright profiles. See the [Linux guide](cli/README.md) for reproduction steps.

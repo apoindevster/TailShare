@@ -1,5 +1,3 @@
-//go:build linux
-
 package share
 
 import (
@@ -25,9 +23,24 @@ import (
 	"tailscale.com/types/logger"
 )
 
+func testDir(t *testing.T) string {
+	t.Helper()
+	path, err := filepath.EvalSymlinks(t.TempDir())
+	check(t, err)
+	return path
+}
+
 func testPaths(t *testing.T) Paths {
-	d := t.TempDir()
-	return Paths{filepath.Join(d, "config"), filepath.Join(d, "state"), filepath.Join(d, "run")}
+	d := testDir(t)
+	run := filepath.Join(d, "run")
+	// Darwin has a 104-byte sun_path. Its default TMPDIR alone can use most of it.
+	if len(run) > 85 && filepath.VolumeName(run) == "" {
+		short, err := os.MkdirTemp("/tmp", "ts-")
+		check(t, err)
+		t.Cleanup(func() { os.RemoveAll(short) })
+		run = short
+	}
+	return Paths{filepath.Join(d, "config"), filepath.Join(d, "state"), run}
 }
 func testIdentity(context.Context) (*tailcat.PrivateKey, error) {
 	k := tailcat.NewPrivateKey()
@@ -61,7 +74,7 @@ func TestBrowser(t *testing.T) {
 		return startServer(ctx, k, accept, region)
 	}}
 	paths := testPaths(t)
-	dir := filepath.Join(t.TempDir(), "Album")
+	dir := filepath.Join(testDir(t), "Album")
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -87,8 +100,22 @@ func TestBrowser(t *testing.T) {
 	payload, _ := json.Marshal([]string{srv.URL, base64.StdEncoding.EncodeToString(spki[:]), res.Key, dir, linked.Link})
 	cmd := exec.CommandContext(ctx, "node", "browser.mjs")
 	cmd.Stdin = bytes.NewReader(payload)
-	if b, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("browser check: %v: %.1200s", err, b)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	b, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("browser check: %v: %.1200s", err, stderr.String())
+	} else if os.Getenv("TAILSHARE_BROWSER_PERF") == "1" {
+		var timings []float64
+		if json.Unmarshal(b, &timings) != nil || len(timings) != 3 {
+			t.Fatal("missing browser timings")
+		}
+		for i, ms := range timings {
+			if ms <= 0 {
+				t.Fatal("invalid browser duration")
+			}
+			t.Logf("32 MiB native to Chromium, sample %d: %.1f ms, %.2f MiB/s", i+1, ms, 32000/ms)
+		}
 	}
 	list, err := m.handle(ctx, Request{Action: "list"})
 	if err != nil || len(list.Shares) != 2 || list.Shares[0].Uses != 1 || list.Shares[1].Uses != 1 {

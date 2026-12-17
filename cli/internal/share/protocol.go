@@ -1,5 +1,3 @@
-//go:build linux
-
 package share
 
 import (
@@ -100,7 +98,10 @@ func (p *peer) read(wait time.Duration) (message, error) {
 	err := json.Unmarshal(body, &msg)
 	return msg, err
 }
-func (p *peer) send(kind byte, b []byte) error {
+
+// The first five bytes are reserved for type and payload length. Write the
+// complete frame once. The caller owns its storage until Write returns.
+func (p *peer) sendFrame(kind byte, frame []byte) error {
 	p.write.Lock()
 	defer p.write.Unlock()
 	p.mgr.mu.Lock()
@@ -110,13 +111,8 @@ func (p *peer) send(kind byte, b []byte) error {
 		return net.ErrClosed
 	}
 	p.conn.SetWriteDeadline(time.Now().Add(2 * time.Minute))
-	var header [5]byte
-	header[0] = kind
-	binary.BigEndian.PutUint32(header[1:], uint32(len(b)))
-	// One write across the netstack per frame. A failed frame poisons the stream.
-	frame := make([]byte, len(b)+5)
-	copy(frame, header[:])
-	copy(frame[5:], b)
+	frame[0] = kind
+	binary.BigEndian.PutUint32(frame[1:5], uint32(len(frame)-5))
 	n, err := p.conn.Write(frame)
 	if err == nil && n != len(frame) {
 		err = io.ErrShortWrite
@@ -131,7 +127,9 @@ func (p *peer) json(v any) error {
 	if err != nil || len(data) > maxManifest {
 		return errors.New("invalid response")
 	}
-	return p.send(1, data)
+	frame := make([]byte, 5+len(data))
+	copy(frame[5:], data)
+	return p.sendFrame(1, frame)
 }
 func (p *peer) reject(err error) {
 	code := "rejected"
@@ -166,6 +164,11 @@ func (p *peer) serve() {
 	m.mu.Lock()
 	if !s.live() || p.ctx.Err() != nil || subtle.ConstantTimeCompare([]byte(hello.Token), []byte(s.Token)) != 1 {
 		m.mu.Unlock()
+		return
+	}
+	if _, err := s.admission(hello.Resume); err != nil {
+		m.mu.Unlock()
+		p.reject(err)
 		return
 	}
 	roots := s.Sources
@@ -219,11 +222,12 @@ func (p *peer) serve() {
 			p.json(map[string]string{"type": "bye"})
 			return
 		}
-		entry, ok := cat.byID[req.ID]
+		index, ok := cat.byID[req.ID]
 		if req.Type != "get" || !ok {
 			p.reject(errors.New("Invalid file request."))
 			return
 		}
+		entry := cat.Entries[index]
 		off := req.Offset
 		if off < 0 || off > entry.Size || off != entry.Size && off%chunk != 0 || off > 0 && (ticket == "" || len(req.Prefix) != 64) {
 			p.reject(errors.New("Invalid resume offset or verification digest."))
@@ -262,7 +266,16 @@ func (p *peer) stream(e entry, req message) error {
 		return errChanged
 	}
 	h := sha256.New()
-	buf := make([]byte, chunk)
+	// Reuse one frame for the file, including prefix verification and the
+	// final short chunk. Concurrent expiry updates use their own control frame.
+	// Keep full-size reads at a page-sized offset from the allocation.
+	// Reading at byte 5 instead made large transfers slower in benchmarks.
+	offset := 5
+	if e.Size >= chunk {
+		offset = 4096
+	}
+	frame := make([]byte, int64(offset)+min(int64(chunk), e.Size))[offset-5:]
+	buf := frame[5:]
 	var beat time.Time
 	for n := int64(0); n < req.Offset; {
 		if p.ctx.Err() != nil {
@@ -302,7 +315,7 @@ func (p *peer) stream(e entry, req message) error {
 			return errChanged
 		}
 		h.Write(b)
-		if err := p.send(2, b); err != nil {
+		if err := p.sendFrame(2, frame[:5+len(b)]); err != nil {
 			return err
 		}
 		n += int64(len(b))

@@ -1,5 +1,3 @@
-//go:build linux
-
 package share
 
 import (
@@ -15,11 +13,9 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"syscall"
 	"unicode/utf16"
 	"unicode/utf8"
 
-	"golang.org/x/sys/unix"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -44,35 +40,53 @@ type entry struct {
 	Modified int64  `json:"modified"`
 	local    string
 	info     fs.FileInfo
+	stamp    int64
 }
 
 type catalog struct {
 	Entries []entry
-	byID    map[string]entry
+	byID    map[string]int
 	Size    int64
 	Files   int
 }
 
+var errPrivatePath = errors.New("TailShare's private directory cannot be shared")
 var reserved = regexp.MustCompile("(?i)^(con|prn|aux|nul|com[0-9]|lpt[0-9])([.]|$)")
 var unsafeName = regexp.MustCompile(`[\\<>:"|?*\x00-\x1f\x7f-\x{9f}\x{202a}-\x{202e}\x{2066}-\x{2069}]`)
+
+// Browser limits count UTF-16 units. UTF-8 byte length is an upper bound.
+func fitsUTF16(s string, limit int) bool {
+	if len(s) <= limit {
+		return true
+	}
+	for _, r := range s {
+		limit -= utf16.RuneLen(r)
+		if limit < 0 {
+			return false
+		}
+	}
+	return true
+}
 
 func safeName(s string) bool {
 	return s != "" && utf8.ValidString(s) && norm.NFC.IsNormalString(s) && !strings.HasPrefix(s, ".") &&
 		!strings.HasSuffix(s, ".") && !strings.HasSuffix(s, " ") && !reserved.MatchString(s) &&
-		!unsafeName.MatchString(s) && !strings.Contains(s, "/") && len(utf16.Encode([]rune(s))) <= 255
+		!unsafeName.MatchString(s) && !strings.Contains(s, "/") && fitsUTF16(s, 255)
 }
 
-// Never follow a symlink in any component, even if an ancestor is exchanged
-// between the directory listing and a later download. O_NONBLOCK avoids FIFOs.
-func openLocal(path string) (*os.File, error) {
-	fd, err := unix.Openat2(unix.AT_FDCWD, path, &unix.OpenHow{
-		Flags:   unix.O_RDONLY | unix.O_NOCTTY | unix.O_CLOEXEC | unix.O_NONBLOCK,
-		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
-	})
-	if err != nil {
-		return nil, err
+// Validate native path components separately from the drive and separators.
+// Keep the actual disk spelling for opens, but normalize browser paths to NFC.
+func validSourcePath(p string) bool {
+	if !filepath.IsAbs(p) || filepath.Clean(p) != p || !validVolume(p) {
+		return false
 	}
-	return os.NewFile(uintptr(fd), path), nil
+	relative := strings.TrimPrefix(strings.TrimPrefix(p, filepath.VolumeName(p)), string(filepath.Separator))
+	for _, component := range strings.Split(relative, string(filepath.Separator)) {
+		if !utf8.ValidString(component) || !safeName(norm.NFC.String(component)) {
+			return false
+		}
+	}
+	return true
 }
 
 func sources(paths []string) ([]Source, error) {
@@ -81,7 +95,8 @@ func sources(paths []string) ([]Source, error) {
 	}
 	out := make([]Source, 0, len(paths))
 	for _, p := range paths {
-		if !filepath.IsAbs(p) || filepath.Clean(p) != p || strings.Contains(p, "/.") || !safeName(filepath.Base(p)) || unsafeName.MatchString(p) || !utf8.ValidString(p) {
+		p = localPath(p)
+		if !validSourcePath(p) {
 			return nil, errors.New("select a non-hidden file or folder with a portable name")
 		}
 		info, err := os.Lstat(p)
@@ -96,16 +111,37 @@ func sources(paths []string) ([]Source, error) {
 // At creation, all explicitly selected paths must be shareable. Later,
 // a removed path disappears from the listing until it is restored.
 func scan(src []Source, protected []string, creating bool) (*catalog, error) {
-	c := &catalog{Entries: []entry{}, byID: map[string]entry{}}
+	c := &catalog{Entries: []entry{}}
 	names := map[string]bool{}
-	var walk func(string, string, bool) error
-	walk = func(local, virtual string, isDir bool) error {
-		for _, dir := range protected {
-			if local == dir || strings.HasPrefix(local, dir+"/") {
-				return errors.New("TailShare's private directory cannot be shared")
+	// A volume alias (for example the macOS Data volume) can give a private
+	// directory a second absolute spelling. Compare directory identities too.
+	var privateDirs []fs.FileInfo
+	for _, dir := range protected {
+		info, err := os.Lstat(dir)
+		if err != nil || !info.IsDir() {
+			return nil, errors.New("cannot verify TailShare's private directory")
+		}
+		privateDirs = append(privateDirs, info)
+	}
+	isPrivate := func(info fs.FileInfo) bool {
+		for _, dir := range privateDirs {
+			if os.SameFile(info, dir) {
+				return true
 			}
 		}
-		if len(c.Entries) >= maxEntries || strings.Count(virtual, "/") >= 32 || len(utf16.Encode([]rune(virtual))) > 1024 {
+		return false
+	}
+
+	var walk func(string, string, bool) error
+	walk = func(local, virtual string, isDir bool) error {
+		if isDir {
+			for _, dir := range protected {
+				if strings.EqualFold(norm.NFC.String(local), norm.NFC.String(dir)) {
+					return errPrivatePath
+				}
+			}
+		}
+		if len(c.Entries) >= maxEntries || strings.Count(virtual, "/") >= 32 || !fitsUTF16(virtual, 1024) {
 			return errors.New("share exceeds browser file count or path limits")
 		}
 		required := creating && !strings.Contains(virtual, "/")
@@ -116,7 +152,7 @@ func scan(src []Source, protected []string, creating bool) (*catalog, error) {
 		names[name] = true
 		f, err := openLocal(local)
 		if err != nil {
-			if !required && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR)) {
+			if !required && (errors.Is(err, fs.ErrNotExist) || unsupportedPath(err)) {
 				return nil
 			}
 			return fmt.Errorf("cannot safely open source: %w", err)
@@ -126,7 +162,17 @@ func scan(src []Source, protected []string, creating bool) (*catalog, error) {
 		if err != nil {
 			return errors.New("cannot inspect source")
 		}
-		if info.IsDir() != isDir || (!isDir && (!info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1)) {
+		// The root's ancestors are checked once below. Every nested directory
+		// is checked by identity before we descend into it.
+		if isDir && isPrivate(info) {
+			return errPrivatePath
+		}
+		var stamp int64
+		ok := true
+		if !isDir {
+			stamp, ok = fileStamp(f, info)
+		}
+		if !visible(info) || info.IsDir() != isDir || (!isDir && (!info.Mode().IsRegular() || !ok)) {
 			if !required {
 				return nil
 			}
@@ -146,7 +192,7 @@ func scan(src []Source, protected []string, creating bool) (*catalog, error) {
 					if strings.HasPrefix(item.Name(), ".") || !item.IsDir() && !item.Type().IsRegular() {
 						continue
 					}
-					if err := walk(filepath.Join(local, item.Name()), virtual+"/"+item.Name(), item.IsDir()); err != nil {
+					if err := walk(filepath.Join(local, item.Name()), virtual+"/"+norm.NFC.String(item.Name()), item.IsDir()); err != nil {
 						return err
 					}
 				}
@@ -163,18 +209,41 @@ func scan(src []Source, protected []string, creating bool) (*catalog, error) {
 		e.Size = info.Size()
 		e.Modified = max(int64(0), info.ModTime().UnixMilli())
 		e.info = info
+		e.stamp = stamp
 		c.Entries = append(c.Entries, e)
 		c.Size += e.Size
 		c.Files++
-		c.byID[e.ID] = e
 		return nil
 	}
 	for _, root := range src {
-		if err := walk(root.Path, filepath.Base(root.Path), root.Directory); err != nil {
+		for _, dir := range protected {
+			if privatePath(root.Path, dir) {
+				return nil, errPrivatePath
+			}
+		}
+		if len(privateDirs) > 0 {
+			for parent := filepath.Dir(root.Path); parent != filepath.Dir(parent); parent = filepath.Dir(parent) {
+				info, err := os.Lstat(parent)
+				if err != nil && !errors.Is(err, fs.ErrNotExist) {
+					return nil, errors.New("cannot verify source directory")
+				}
+				if err == nil && isPrivate(info) {
+					return nil, errPrivatePath
+				}
+			}
+		}
+		if err := walk(root.Path, norm.NFC.String(filepath.Base(root.Path)), root.Directory); err != nil {
 			return nil, err
 		}
 	}
 	sort.Slice(c.Entries, func(i, j int) bool { return c.Entries[i].Path < c.Entries[j].Path })
+	// Index the final sorted slice instead of duplicating every file record.
+	c.byID = make(map[string]int, c.Files)
+	for i := range c.Entries {
+		if e := &c.Entries[i]; e.Kind == "file" {
+			c.byID[e.ID] = i
+		}
+	}
 	raw, err := json.Marshal(c.Entries)
 	if err != nil || len(raw) > maxManifest-1024 {
 		return nil, errors.New("browser manifest exceeds 4 MiB")
@@ -184,6 +253,26 @@ func scan(src []Source, protected []string, creating bool) (*catalog, error) {
 
 func (e entry) matches(f *os.File) bool {
 	info, err := f.Stat()
-	return err == nil && info.Mode().IsRegular() && info.Sys().(*syscall.Stat_t).Nlink == 1 && os.SameFile(info, e.info) && e.Size == info.Size() &&
-		info.ModTime().Equal(e.info.ModTime()) && info.Sys().(*syscall.Stat_t).Ctim == e.info.Sys().(*syscall.Stat_t).Ctim
+	if err != nil || !visible(info) || !info.Mode().IsRegular() || e.Size != info.Size() || !info.ModTime().Equal(e.info.ModTime()) || !os.SameFile(info, e.info) {
+		return false
+	}
+	stamp, ok := fileStamp(f, info)
+	return ok && stamp == e.stamp
+}
+
+// Compare complete components, including case and Unicode aliases on common
+// macOS and Windows volumes. Never expose TailShare state under a different case.
+func privatePath(local, dir string) bool {
+	local = norm.NFC.String(local)
+	dir = norm.NFC.String(dir)
+	for {
+		if strings.EqualFold(local, dir) {
+			return true
+		}
+		parent := filepath.Dir(local)
+		if parent == local {
+			return false
+		}
+		local = parent
+	}
 }

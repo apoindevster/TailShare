@@ -1,5 +1,3 @@
-//go:build linux
-
 package share
 
 import (
@@ -10,7 +8,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"unicode"
 )
 
@@ -49,13 +46,13 @@ func validateWebURL(raw string) (string, error) {
 
 func (p Paths) webURLFile() string { return filepath.Join(p.Config, "web-url") }
 
-// Resolve the destination in the calling CLI or TUI. A systemd user service
+// Resolve the destination in the calling CLI or TUI. A background service
 // doesn't inherit shell overrides, and building a link requires no restart.
 func (p Paths) WebURL() (string, error) {
 	if raw := os.Getenv("TAILSHARE_WEB_URL"); raw != "" {
 		return validateWebURL(raw)
 	}
-	f, err := os.OpenFile(p.webURLFile(), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := openConfig(p.webURLFile())
 	if os.IsNotExist(err) {
 		return site, nil
 	}
@@ -67,7 +64,7 @@ func (p Paths) WebURL() (string, error) {
 		return "", err
 	}
 	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0022 != 0 || fi.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+	if err != nil || !fi.Mode().IsRegular() || !secureFile(p.webURLFile(), fi, 0022) {
 		return "", errors.New("unsafe TailShare web-url file")
 	}
 	b, err := io.ReadAll(io.LimitReader(f, maxWebURL+2))
@@ -103,7 +100,7 @@ func (p Paths) ResetWebURL() error {
 	if err := privateDir(p.Config); err != nil {
 		return err
 	}
-	err := syscall.Unlink(p.webURLFile())
+	err := removeFile(p.webURLFile())
 	if os.IsNotExist(err) {
 		return nil
 	}

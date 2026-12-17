@@ -1,5 +1,3 @@
-//go:build linux
-
 package share
 
 import (
@@ -19,7 +17,6 @@ import (
 	"time"
 
 	"github.com/tailscale/tailcat"
-	"golang.org/x/sys/unix"
 )
 
 var offline = network{testIdentity, func(context.Context, *tailcat.PrivateKey, func(net.Conn)) (io.Closer, error) {
@@ -46,7 +43,7 @@ func ask(t *testing.T, m *manager, q Request) Result {
 }
 func publish(t *testing.T, m *manager, limit int) (string, string) {
 	t.Helper()
-	name := filepath.Join(t.TempDir(), "live.bin")
+	name := filepath.Join(testDir(t), "live.bin")
 	check(t, os.WriteFile(name, bytes.Repeat([]byte{3}, chunk*4), 0600))
 	r := ask(t, m, Request{Action: "share", Paths: []string{name}, Duration: 3600000, Limit: limit})
 	values, err := url.ParseQuery(r.Key)
@@ -71,7 +68,7 @@ func TestDurablePolicy(t *testing.T) {
 	for _, path := range []string{filepath.Join(paths.Config, "master.key"), filepath.Join(paths.State, "state.db")} {
 		fi, err := os.Stat(path)
 		check(t, err)
-		if fi.Mode().Perm() != 0600 {
+		if !secureFile(path, fi, 0077) {
 			t.Fatal("incorrect permissions")
 		}
 		b, err := os.ReadFile(path)
@@ -140,7 +137,7 @@ func TestExpiryAcrossDowntimeAndKeyLoss(t *testing.T) {
 		other.close()
 		t.Fatal("loaded with wrong key")
 	}
-	check(t, os.Chmod(key, 0644))
+	makePublic(t, key)
 	if db, err := openStore(paths); err == nil {
 		db.db.Close()
 		t.Fatal("accepted insecure key")
@@ -185,9 +182,9 @@ func frame(t *testing.T, c net.Conn) (byte, []byte) {
 }
 
 type response struct {
-	Type, Code, ResumeToken string
-	Entries                 []entry
-	ExpiresAt               int64
+	Type, Code, ResumeToken, Message string
+	Entries                          []entry
+	ExpiresAt                        int64
 }
 
 func read(t *testing.T, c net.Conn, kind string) response {
@@ -262,7 +259,15 @@ func TestFileChangedMidstream(t *testing.T) {
 		t.Fatal("missing progress")
 	}
 	path := r.Shares[0].Sources[0].Path
-	check(t, os.WriteFile(path, bytes.Repeat([]byte{5}, 4*chunk), 0600))
+	// Overwrite in place. os.WriteFile truncates first and can cause a
+	// legitimate early EOF, which is exercised separately.
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	check(t, err)
+	_, err = f.WriteAt(bytes.Repeat([]byte{5}, 4*chunk), 0)
+	check(t, f.Close())
+	check(t, err)
+	changed := time.UnixMilli(manifest.Entries[0].Modified).Add(-time.Minute)
+	check(t, os.Chtimes(path, changed, changed))
 	for i := 0; i < 3; i++ {
 		if k, _ := frame(t, b); k != 2 {
 			t.Fatal("expected file frame")
@@ -314,7 +319,7 @@ func TestExpiryInterruptsActiveTransfer(t *testing.T) {
 	}
 }
 func TestLiveCatalogBoundaries(t *testing.T) {
-	d := t.TempDir()
+	d := testDir(t)
 	root := filepath.Join(d, "Album")
 	check(t, os.Mkdir(root, 0700))
 	file := filepath.Join(root, "hello")
@@ -322,9 +327,9 @@ func TestLiveCatalogBoundaries(t *testing.T) {
 	check(t, os.WriteFile(file, []byte("v1"), 0600))
 	check(t, os.WriteFile(secret, []byte("secret"), 0600))
 	check(t, os.Link(secret, filepath.Join(root, "alias")))
-	check(t, os.Symlink(secret, filepath.Join(root, "sym")))
+
 	check(t, os.WriteFile(filepath.Join(root, ".hidden"), nil, 0600))
-	check(t, unix.Mkfifo(filepath.Join(root, "pipe"), 0600))
+	addSpecialFiles(t, root, secret)
 	s, err := sources([]string{root})
 	check(t, err)
 	cat, err := scan(s, nil, true)
@@ -340,19 +345,22 @@ func TestLiveCatalogBoundaries(t *testing.T) {
 			t.Fatal("accepted unsafe filename")
 		}
 	}
-	check(t, os.WriteFile(filepath.Join(root, "HELLO"), nil, 0600))
-	if _, err := scan(s, nil, true); err == nil {
+	// Two separately selected names must collide even on case-insensitive hosts.
+	upper := filepath.Join(d, "HELLO")
+	check(t, os.WriteFile(upper, nil, 0600))
+	separate, err := sources([]string{file, upper})
+	check(t, err)
+	if _, err := scan(separate, nil, true); err == nil {
 		t.Fatal("case collision")
 	}
-	separate, err := sources([]string{file, filepath.Join(root, "HELLO")})
-	check(t, err)
 	check(t, os.Remove(file))
 	if _, err := scan(separate[:1], nil, true); err == nil {
 		t.Fatal("missing file accepted at creation")
 	}
+	check(t, os.WriteFile(filepath.Join(root, "replacement"), nil, 0600))
 	check(t, os.Rename(root, root+"-old"))
-	check(t, os.Symlink(root+"-old", root))
-	if _, err := openLocal(filepath.Join(root, "HELLO")); err == nil {
+	linkDirectory(t, root)
+	if _, err := openLocal(filepath.Join(root, "replacement")); err == nil {
 		t.Fatal("followed substituted parent")
 	}
 	cat, err = scan(s, nil, false)
@@ -378,7 +386,7 @@ func TestLiveCatalogBoundaries(t *testing.T) {
 }
 func TestRuntimeFallback(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", "")
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", testDir(t))
 	p, err := UserPaths()
 	check(t, err)
 	if p.Runtime != p.State {
@@ -393,7 +401,9 @@ func startTestDaemon(t *testing.T, paths Paths, n network) func() {
 	go func() { done <- run(ctx, paths, n) }()
 	stop := sync.OnceFunc(func() {
 		cancel()
-		check(t, <-done)
+		if err := <-done; err != nil {
+			t.Errorf("daemon stopped: %v", err)
+		}
 	})
 	t.Cleanup(stop)
 	deadline := time.Now().Add(3 * time.Second)
@@ -412,14 +422,10 @@ func TestPrivateSocket(t *testing.T) {
 	t.Setenv("TAILSHARE_WEB_URL", "")
 	paths := testPaths(t)
 	stop := startTestDaemon(t, paths, offline)
-	fi, err := os.Stat(paths.socket())
-	check(t, err)
-	if fi.Mode().Perm() != 0600 {
-		t.Fatal("insecure socket")
-	}
-	dir := t.TempDir()
+	verifyEndpoint(t, paths)
+	dir := testDir(t)
 	const saved = "https://files.example.org/receiver/"
-	_, err = paths.SaveWebURL(saved)
+	_, err := paths.SaveWebURL(saved)
 	check(t, err)
 	out, err := Call(paths, Request{Action: "share", Paths: []string{dir}})
 	check(t, err)
@@ -457,5 +463,49 @@ func TestPrivateSocket(t *testing.T) {
 	stop()
 	if _, err := Call(paths, Request{Action: "list"}); !errors.Is(err, ErrOffline) {
 		t.Fatal("socket still active")
+	}
+}
+
+func TestUnicodeSource(t *testing.T) {
+	root := filepath.Join(testDir(t), "Album")
+	check(t, os.Mkdir(root, 0700))
+	name := filepath.Join(root, "Cafe\u0301.jpg")
+	check(t, os.WriteFile(name, []byte("example"), 0600))
+	src, err := sources([]string{root})
+	check(t, err)
+	cat, err := scan(src, nil, true)
+	check(t, err)
+	if cat.Files != 1 || cat.Entries[1].Path != "Album/Café.jpg" {
+		t.Fatal("incorrect browser path")
+	}
+	f, err := openLocal(cat.Entries[1].local)
+	check(t, err)
+	defer f.Close()
+	if !cat.Entries[1].matches(f) {
+		t.Fatal("cannot read the original spelling")
+	}
+}
+
+func TestSSHKeyPermissions(t *testing.T) {
+	p := testPaths(t)
+	key, err := p.SSHHostKey()
+	check(t, err)
+	again, err := p.SSHHostKey()
+	check(t, err)
+	if !bytes.Equal(key, again) {
+		t.Fatal("host key changed")
+	}
+	path := filepath.Join(p.Config, "admins.pub")
+	check(t, os.WriteFile(path, []byte("placeholder"), 0600))
+	if b, err := ReadSSHKeys(path); err != nil || string(b) != "placeholder" {
+		t.Fatal("cannot read key list", err)
+	}
+	makePublic(t, path)
+	if _, err := ReadSSHKeys(path); err == nil {
+		t.Fatal("insecure key list")
+	}
+	makePublic(t, filepath.Join(p.Config, "ssh-host.key"))
+	if _, err := p.SSHHostKey(); err == nil {
+		t.Fatal("insecure host key")
 	}
 }

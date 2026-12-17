@@ -1,5 +1,3 @@
-//go:build linux
-
 package share
 
 import (
@@ -433,48 +431,56 @@ func (m *manager) handle(ctx context.Context, q Request) (Result, error) {
 	return out, nil
 }
 
+// Check capacity and ticket ownership before expensive filesystem work. The
+// check must be repeated under the manager lock when spending a visit.
+func (s *runtimeShare) admission(resume any) (*peer, error) {
+	var ticketID string
+	switch v := resume.(type) {
+	case string:
+		ticketID = digest(v)
+		if len(v) != 64 || s.Visits[ticketID] == 0 {
+			return nil, errors.New("This recipient session has ended.")
+		}
+	case nil, bool:
+		if s.full() {
+			return nil, errors.New("All uses of this share have been consumed.")
+		}
+		if v == true && len(s.Visits) >= 64 {
+			return nil, errors.New("Too many paused recipient sessions.")
+		}
+	default:
+		return nil, errors.New("Invalid invitation.")
+	}
+	total := 0
+	var old *peer
+	for c := range s.peers {
+		if !c.admitted() {
+			continue
+		}
+		if ticketID != "" && c.ticket == ticketID {
+			old = c
+			continue
+		}
+		total++
+	}
+	if total >= 4 {
+		return nil, errBusy
+	}
+	return old, nil
+}
+
 // Persist a hashed ticket before sending it. A reconnect can replace its
 // own stream even if all new visits are taken.
 func (m *manager) admit(s *runtimeShare, p *peer, resume any) (string, error) {
-	var ticket string
-	var old *peer
-	total := 0
-	for c := range s.peers {
-		if c.admitted() {
-			total++
-		}
+	old, err := s.admission(resume)
+	if err != nil {
+		return "", err
 	}
-	switch v := resume.(type) {
-	case string:
-		id := digest(v)
-		if len(v) != 64 || s.Visits[id] == 0 {
-			return "", errors.New("This recipient session has ended.")
-		}
-		for c := range s.peers {
-			if c.admitted() && c.ticket == id {
-				old = c
-				total--
-				break
-			}
-		}
-		ticket = v
-	case nil, bool:
-		if s.full() {
-			return "", errors.New("All uses of this share have been consumed.")
-		}
-		if v == true {
-			if len(s.Visits) >= 64 {
-				return "", errors.New("Too many paused recipient sessions.")
-			}
-			ticket = random(32)
-		}
-	default:
-		return "", errors.New("Invalid invitation.")
+	ticket, rejoin := resume.(string)
+	if resume == true {
+		ticket = random(32)
 	}
-	if total >= 4 {
-		return "", errBusy
-	}
-	if _, rejoin := resume.(string); !rejoin {
+	if !rejoin {
 		r := s.record
 		r.Uses++
 		if ticket != "" {

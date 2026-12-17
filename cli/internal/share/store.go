@@ -1,5 +1,3 @@
-//go:build linux
-
 package share
 
 import (
@@ -11,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 	"time"
 
 	"github.com/tailscale/tailcat"
@@ -20,44 +17,16 @@ import (
 
 type Paths struct{ Config, State, Runtime string }
 
-func UserPaths() (Paths, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return Paths{}, err
+func (p Paths) socket() string { return filepath.Join(p.Runtime, "control.sock") }
+func (p Paths) private() []string {
+	dirs := []string{p.Config}
+	if p.State != p.Config {
+		dirs = append(dirs, p.State)
 	}
-	config, err := os.UserConfigDir()
-	if err != nil {
-		return Paths{}, err
+	if p.Runtime != p.State && p.Runtime != p.Config {
+		dirs = append(dirs, p.Runtime)
 	}
-	dir := func(env, def string) string {
-		base := os.Getenv(env)
-		if !filepath.IsAbs(base) {
-			base = def
-		}
-		return filepath.Join(base, "tailshare")
-	}
-	state := dir("XDG_STATE_HOME", filepath.Join(home, ".local", "state"))
-	runtime := state
-	if base := os.Getenv("XDG_RUNTIME_DIR"); filepath.IsAbs(base) {
-		runtime = filepath.Join(base, "tailshare")
-	}
-	return Paths{filepath.Join(config, "tailshare"), state, runtime}, nil
-}
-func (p Paths) socket() string    { return filepath.Join(p.Runtime, "control.sock") }
-func (p Paths) private() []string { return []string{p.Config, p.State, p.Runtime} }
-
-func privateDir(dir string) error {
-	if !filepath.IsAbs(dir) {
-		return errors.New("private directory must be absolute")
-	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	fi, err := os.Lstat(dir)
-	if err != nil || !fi.IsDir() || fi.Mode().Perm()&0077 != 0 || fi.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
-		return errors.New("TailShare directories must be private and owned by this account (0700)")
-	}
-	return nil
+	return dirs
 }
 
 type record struct {
@@ -100,7 +69,7 @@ func openStore(paths Paths) (*store, error) {
 	keyPath := filepath.Join(paths.Config, "master.key")
 	for _, p := range []string{keyPath, dbPath} {
 		fi, err := os.Lstat(p)
-		if err == nil && (!fi.Mode().IsRegular() || fi.Mode().Perm()&0077 != 0 || fi.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid())) {
+		if err == nil && (!fi.Mode().IsRegular() || !secureFile(p, fi, 0077)) {
 			return nil, errors.New("insecure TailShare state or key permissions")
 		}
 		if err != nil && !os.IsNotExist(err) {

@@ -1,16 +1,16 @@
 # TailShare
 
-Encrypted file sharing between browsers, the optional Linux sender, and the Tailcat CLI, with directory browsing and downloads as separate files or ZIP. No account, hosted application backend, or hosted file storage.
+Encrypted file sharing between browsers, the optional desktop sender, and the Tailcat CLI, with directory browsing and downloads as separate files or ZIP. No account, hosted application backend, or hosted file storage.
 
 **[Open TailShare in your browser](https://apoindevster.github.io/TailShare/)** — use the live app on GitHub Pages without installing anything.
 
-**[Install the Linux sender](cli/README.md)** to share live files or folders while your browser and terminal are closed. Manage links, expiry, and uploads in a terminal UI or with scriptable commands.
+**[Install the Linux, macOS or Windows sender](cli/README.md)** to share live files or folders while your browser and terminal are closed. Manage links, expiry, and uploads in a terminal UI or with scriptable commands.
 
 [![TailShare's neon desktop interface, with file and folder selection, browser or CLI destination, and share expiry controls.](docs/images/tailshare.png)](https://apoindevster.github.io/TailShare/)
 
 TailShare is a static web application built with React, TypeScript, and [Tailcat](https://github.com/tailscale/tailcat) compiled to Go WebAssembly. Inspired by [Tailcatchat](https://github.com/tailscale/tailcatchat).
 
-Browser Tailcat currently carries encrypted traffic through public DERP relays. The static host serves the app and WASM, `tailcat.dev` supplies the relay map, and DERP carries end-to-end encrypted streams. Both endpoints must remain online and awake. The sender can be a browser, the Linux daemon, or `tailcat serve files`. A browser can also send to `tailcat recv`.
+Browser Tailcat currently carries encrypted traffic through public DERP relays. The static host serves the app and WASM, `tailcat.dev` supplies the relay map, and DERP carries end-to-end encrypted streams. Both endpoints must remain online and awake. The sender can be a browser, the TailShare daemon, or `tailcat serve files`. A browser can also send to `tailcat recv`.
 
 ## Run locally
 
@@ -49,9 +49,9 @@ Progress and the live **Data sent** total count file payload bytes after transpo
 
 Stop sharing or timed expiry marks active uploads **Interrupted**. A recipient disconnect may not appear until a write fails or times out. Creating a fresh share, changing the selected files, or reloading the page resets the history and byte total. Browser-to-CLI transfers keep their existing upload progress and acknowledgement behavior.
 
-## Share from Linux without an open browser
+## Share from Linux, macOS or Windows without an open browser
 
-Install the [latest Linux release](https://github.com/apoindevster/TailShare/releases/latest) with Go or download the archive for your CPU. Make sure your Go binary directory is on `PATH`.
+Install a [release for your platform](https://github.com/apoindevster/TailShare/releases) with Go or download the archive for your CPU. For macOS, Windows or SSH, use v0.2.0 or later. See the [installation guide](cli/README.md#install) for system requirements and checksum verification. Make sure your Go binary directory is on `PATH`.
 
 ```sh
 go install -trimpath github.com/apoindevster/TailShare/cli/cmd/tailshare@latest
@@ -66,7 +66,7 @@ For a [custom browser URL](cli/README.md#custom-browser-url), run `tailshare con
 
 New files added to a shared folder become accessible under the same invitation. Connected recipients can **Refresh file list** without using another visit. If a file changes during download, refresh and retry. A daemon share starts with its own link. Closing a browser-hosted sender still ends that browser share.
 
-See the [Linux guide](cli/README.md) for Go installation from GitHub, foreground operation without systemd, logout behavior, command examples, local state, and file restrictions.
+For remote administration, [host the manager over SSH](cli/README.md#manage-shares-over-ssh) with a dedicated public key list. SSH is off by default. See the [sender guide](cli/README.md) for foreground operation, login behavior, commands, local state and file restrictions.
 
 ## Add to your phone's home screen
 
@@ -212,7 +212,7 @@ GOOS=js GOARCH=wasm govulncheck -tags="$(cat build-tags.txt),ts_omit_exec,ts_omi
 
 ## Architecture
 
-The [Linux sender](cli/) is a separate Go module. Its [workflow](.github/workflows/cli.yml) tests an actual native sender against the production browser build on a private relay, then packages Linux amd64 and arm64 archives. GitHub Pages and Cloudflare Pages use only the static `dist/` output. No daemon, native binary, or private state is deployed with the site.
+The [native sender](cli/) is a separate Go module. Its [workflow](.github/workflows/cli.yml) tests the native sender on each OS and gates release of the six AMD64 and ARM64 archives on the native checks. Browser interoperability uses a private relay. GitHub Pages and Cloudflare Pages use only the static `dist/` output. No daemon, native binary, or private state is deployed with the site.
 
 - `src/lib/model.ts`: virtual file tree, manifest validation, safe paths, fragment capabilities.
 - `src/lib/picker.ts`: local picker and recursive drop enumeration. Only selected `File` objects are retained.

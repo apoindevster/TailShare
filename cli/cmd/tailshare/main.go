@@ -1,5 +1,3 @@
-//go:build linux
-
 package main
 
 import (
@@ -23,10 +21,12 @@ import (
 	"github.com/spf13/pflag"
 )
 
-const usage = `TailShare • live read-only sharing on Linux
+const usage = `TailShare • live read-only sharing
 
   tailshare [tui]                                 Manage shares interactively
   tailshare daemon                                Run in foreground
+  tailshare ssh --authorized-keys FILE [--listen 127.0.0.1:2222]
+                                                   Host the management TUI over SSH
   tailshare service install|uninstall|status
   tailshare service enable|disable [--now]
   tailshare service start|stop|restart
@@ -202,10 +202,14 @@ func run(args []string) error {
 		return err
 	}
 	switch args[0] {
+	case "ssh":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return runSSH(ctx, paths, args[1:])
 	case "config":
 		return webURLCommand(paths, args[1:])
 	case "daemon":
-		if len(args) != 1 {
+		if !daemonOptions(args[1:]) {
 			return errors.New("daemon takes no arguments")
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -225,9 +229,6 @@ func run(args []string) error {
 	out, err := share.Call(paths, q)
 	if err != nil {
 		return err
-	}
-	if q.Action == "transfers" {
-		out.Shares = nil
 	}
 	if q.Action == "list" {
 		out.Transfers = nil

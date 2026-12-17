@@ -1,5 +1,3 @@
-//go:build linux
-
 package share
 
 import (
@@ -7,26 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
-	"os"
 	"sync"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
-
-func sameUser(c *net.UnixConn) bool {
-	raw, err := c.SyscallConn()
-	if err != nil {
-		return false
-	}
-	var allowed bool
-	err = raw.Control(func(fd uintptr) {
-		cred, err := unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
-		allowed = err == nil && cred.Uid == uint32(os.Geteuid())
-	})
-	return err == nil && allowed
-}
 
 func Run(ctx context.Context, paths Paths) error { return run(ctx, paths, native) }
 func run(ctx context.Context, paths Paths, n network) error {
@@ -35,28 +16,11 @@ func run(ctx context.Context, paths Paths, n network) error {
 		return err
 	}
 	defer m.close()
-	socket := paths.socket()
-	// The database lock serializes startup, including stale socket removal.
-	if fi, err := os.Lstat(socket); err == nil {
-		if fi.Mode()&os.ModeSocket == 0 {
-			return errors.New("control socket path is occupied")
-		}
-		if c, err := net.DialTimeout("unix", socket, time.Second); err == nil {
-			c.Close()
-			return errors.New("daemon already running")
-		}
-		if err = os.Remove(socket); err != nil {
-			return err
-		}
-	}
-	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
+	ln, err := listenLocal(paths)
 	if err != nil {
 		return err
 	}
 	defer ln.Close()
-	if err := os.Chmod(socket, 0600); err != nil {
-		return err
-	}
 	ctx, cancel := context.WithCancel(ctx)
 	var handlers sync.WaitGroup
 	defer handlers.Wait()
@@ -76,7 +40,7 @@ func run(ctx context.Context, paths Paths, n network) error {
 	})
 	slots := make(chan struct{}, 16)
 	for {
-		c, err := ln.AcceptUnix()
+		c, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -118,6 +82,11 @@ var ErrOffline = errors.New("daemon unavailable — start it with tailshare serv
 
 func Call(paths Paths, q Request) (Result, error) {
 	var res Result
+	// The original Linux daemon exposes transfers in its list snapshot.
+	transfersOnly := q.Action == "transfers"
+	if transfersOnly {
+		q.Action = "list"
+	}
 	var base string
 	if q.Action == "share" || q.Action == "links" {
 		// Check before creating a share, so a bad setting can't leave an
@@ -128,12 +97,12 @@ func Call(paths Paths, q Request) (Result, error) {
 			return res, err
 		}
 	}
-	c, err := net.DialTimeout("unix", paths.socket(), time.Second)
+	c, err := dialLocal(paths)
 	if err != nil {
 		return res, ErrOffline
 	}
 	defer c.Close()
-	if !sameUser(c.(*net.UnixConn)) {
+	if !sameUser(c) {
 		return res, errors.New("daemon belongs to another user")
 	}
 	c.SetDeadline(time.Now().Add(45 * time.Second))
@@ -145,6 +114,9 @@ func Call(paths Paths, q Request) (Result, error) {
 	}
 	if res.Error != "" {
 		return Result{}, errors.New(res.Error)
+	}
+	if transfersOnly {
+		res.Shares = nil
 	}
 	if base != "" && res.Key != "" {
 		// Construct from the key so older running daemons work as well.

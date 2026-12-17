@@ -1,4 +1,4 @@
-name: Linux sender
+name: Native sender
 
 on:
   push:
@@ -53,20 +53,86 @@ jobs:
         env:
           TAILSHARE_BROWSER_TEST: "1"
         run: go test -count=1 -timeout=150s -run '^TestBrowser$' ./internal/share
-      - name: Package Linux amd64 and arm64
-        run: bash cli/package-linux.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: tailshare-linux
+          name: test-receiver
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+      - name: Package all six targets
+        run: bash cli/package.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tailshare-packages
           include-hidden-files: true
           if-no-files-found: error
           path: |
             cli/.build/*.tar.gz
+            cli/.build/*.zip
             cli/.build/SHA256SUMS
+
+  native:
+    needs: test-and-package
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04-arm, browser: false }
+          - { os: macos-15-intel, browser: false }
+          - { os: macos-15, browser: true }
+          - { os: windows-2025, browser: true }
+          - { os: windows-11-arm, browser: false }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: cli/go.mod
+          cache-dependency-path: |
+            cli/go.sum
+            transport/go.sum
+      - name: Test native filesystem, IPC, service registration, TUI and SSH
+        working-directory: cli
+        env:
+          TAILSHARE_SERVICE_TEST: "1"
+        run: go test -count=1 ./...
+      - name: Check native sender
+        working-directory: cli
+        run: go vet ./...
+      - name: Build native sender
+        working-directory: cli
+        run: go build -trimpath ./cmd/tailshare
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: matrix.browser
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - name: Fetch the same production receiver used in the Linux test
+        if: matrix.browser
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "${{ github.run_id }}" --name test-receiver --dir dist
+      - name: Install the browser test dependencies
+        if: matrix.browser
+        run: |
+          npm ci
+          npx playwright install chromium
+      - name: Test the native sender with Chromium
+        if: matrix.browser
+        working-directory: cli
+        env:
+          TAILSHARE_BROWSER_TEST: "1"
+        run: go test -count=1 -timeout=150s -run '^TestBrowser$' ./internal/share
 
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cli/v')
-    needs: test-and-package
+    needs: [test-and-package, native]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -78,16 +144,16 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Publish the verified Linux packages
+      - name: Publish the verified packages
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           [[ "$GITHUB_REF_NAME" =~ ^cli/v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           version="${GITHUB_REF_NAME#cli/}"
-          gh run download "$GITHUB_RUN_ID" --name tailshare-linux --dir "$RUNNER_TEMP/packages"
+          gh run download "$GITHUB_RUN_ID" --name tailshare-packages --dir "$RUNNER_TEMP/packages"
           (cd "$RUNNER_TEMP/packages" && sha256sum --check --strict SHA256SUMS)
           gh release create "$GITHUB_REF_NAME" --verify-tag --notes-from-tag \
-            --title "TailShare for Linux $version" \
-            "$RUNNER_TEMP/packages/tailshare-linux-amd64.tar.gz" \
-            "$RUNNER_TEMP/packages/tailshare-linux-arm64.tar.gz" \
+            --title "TailShare $version" \
+            "$RUNNER_TEMP/packages"/tailshare-{linux,darwin}-{amd64,arm64}.tar.gz \
+            "$RUNNER_TEMP/packages"/tailshare-windows-{amd64,arm64}.zip \
             "$RUNNER_TEMP/packages/SHA256SUMS"

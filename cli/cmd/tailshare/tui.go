@@ -1,5 +1,3 @@
-//go:build linux
-
 package main
 
 import (
@@ -17,6 +15,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/huh/v2"
 	"github.com/apoindevster/TailShare/cli/internal/share"
+	"golang.org/x/text/unicode/norm"
 )
 
 // The terminal owns presentation state only. All filesystem, service and
@@ -25,13 +24,14 @@ type model struct {
 	paths                         share.Paths
 	w, h, index, scroll           int
 	screen, notice                string
-	online, busy, reveal          bool
+	online, busy, reveal, remote  bool
 	result                        share.Result
 	link                          share.Result
 	currentID, confirm, confirmID string
-	serviceStatus                 string
+	serviceStatus                 serviceInfo
 	dir                           string
 	dirEntries                    []string
+	searchNames, filtered         []string
 	choices                       []string
 	filter                        textinput.Model
 	selected                      []string
@@ -48,7 +48,6 @@ type snapshot struct {
 	err      error
 	revision uint64
 }
-type serviceInfo string
 type commandDone struct {
 	action, id string
 	result     share.Result
@@ -79,12 +78,11 @@ func newUI(paths share.Paths) *model {
 	return &model{paths: paths, w: 80, h: 24, screen: "shares", bar: bar, filter: filter}
 }
 func statusCmd() tea.Msg {
-	s, err := service([]string{"status"})
-	if err != nil {
-		s = "User service unavailable."
-	}
-	return serviceInfo(s)
+	info, err := serviceStatus()
+	info.unavailable = err != nil
+	return info
 }
+
 func (m *model) load() tea.Cmd {
 	paths, revision := m.paths, m.revision
 	return func() tea.Msg {
@@ -121,13 +119,17 @@ func (m *model) readDir(path string) tea.Cmd {
 	m.filter.Blur()
 	m.filter.Reset()
 	m.dirEntries = nil
+	m.searchNames, m.filtered = nil, nil
 	m.choices = nil
 	m.cursor = 0
 	return func() tea.Msg {
-		files, err := os.ReadDir(path)
+		if path == "" {
+			return drives()
+		}
+		files, err := share.PickerEntries(path)
 		d := directory{path: path, err: err}
 		for _, f := range files {
-			if strings.HasPrefix(f.Name(), ".") || !f.IsDir() && !f.Type().IsRegular() {
+			if !share.PickerVisible(f) {
 				continue
 			}
 			name := f.Name()
@@ -148,19 +150,30 @@ func (m *model) filterChoices() {
 		current = m.choices[m.cursor]
 	}
 	m.choices = m.dirEntries
-	if query := strings.ToLower(m.filter.Value()); query != "" {
-		m.choices = nil
-		for _, name := range m.dirEntries {
-			if strings.Contains(strings.ToLower(name), query) {
-				m.choices = append(m.choices, name)
+	if query := searchName(m.filter.Value()); query != "" {
+		// Build this only if the user filters. Keep original disk spellings in
+		// the selection, including decomposed names returned by macOS.
+		if m.searchNames == nil {
+			m.searchNames = make([]string, len(m.dirEntries))
+			for i, name := range m.dirEntries {
+				m.searchNames[i] = searchName(name)
 			}
 		}
+		m.filtered = m.filtered[:0]
+		for i, name := range m.searchNames {
+			if strings.Contains(name, query) {
+				m.filtered = append(m.filtered, m.dirEntries[i])
+			}
+		}
+		m.choices = m.filtered
 	}
 	m.cursor = 0
 	if current != "" {
 		m.cursor = max(0, slices.Index(m.choices, current))
 	}
 }
+
+func searchName(name string) string { return strings.ToLower(norm.NFC.String(name)) }
 
 func (m *model) hasFilter() bool {
 	return m.filter.Focused() || m.filter.Value() != ""
@@ -259,7 +272,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Tick(time.Second, func(time.Time) tea.Msg { return poll{} })
 	case serviceInfo:
-		m.serviceStatus = string(v)
+		m.serviceStatus = v
 		return m, nil
 	case commandDone:
 		m.busy = false
@@ -303,6 +316,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case directory:
 		if m.screen == "pick" && m.dir == v.path {
 			m.dirEntries = v.files
+			m.searchNames, m.filtered = nil, nil
 			m.filterChoices()
 			if v.err != nil {
 				m.notice = "Cannot read directory."
@@ -430,12 +444,25 @@ func (m *model) key(k string) tea.Cmd {
 		case "down", "j":
 			m.cursor = max(0, min(m.cursor+1, len(m.choices)-1))
 		case "left", "h", "backspace":
+			if m.dir == "" {
+				return nil
+			}
+			if filepath.VolumeName(m.dir) != "" && filepath.Dir(m.dir) == m.dir {
+				return m.readDir("")
+			}
 			return m.readDir(filepath.Dir(m.dir))
 		case "right", "l", "enter":
 			if strings.HasSuffix(choice, "/") {
+				if m.dir == "" {
+					return m.readDir(filepath.FromSlash(choice))
+				}
 				return m.readDir(filepath.Join(m.dir, choice))
 			}
 		case "space", ".":
+			if m.dir == "" || k == "." && filepath.Dir(m.dir) == m.dir {
+				m.notice = "Open a folder to select files."
+				return nil
+			}
 			path := m.dir
 			if k == "space" {
 				if choice == "" {
@@ -512,7 +539,7 @@ func (m *model) key(k string) tea.Cmd {
 		m.selected = nil
 		dir, err := os.Getwd()
 		if err != nil {
-			dir = "/"
+			dir, _ = os.UserHomeDir()
 		}
 		return m.readDir(dir)
 	}
@@ -525,7 +552,7 @@ func (m *model) key(k string) tea.Cmd {
 				return m.control("start")
 			}
 		case "a":
-			if strings.Contains(m.serviceStatus, "UnitFileState=enabled") {
+			if m.serviceStatus.Enabled {
 				return m.control("disable")
 			}
 			return m.control("enable")

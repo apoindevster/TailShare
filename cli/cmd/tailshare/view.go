@@ -1,5 +1,3 @@
-//go:build linux
-
 package main
 
 import (
@@ -184,16 +182,16 @@ func (m *model) body(w, h int) (string, string) {
 			state = "Running"
 		}
 		startup := "Disabled"
-		if strings.Contains(m.serviceStatus, "UnitFileState=enabled") {
+		if m.serviceStatus.Enabled {
 			startup = "Enabled"
 		}
-		if strings.Contains(m.serviceStatus, "LoadState=not-found") {
+		if !m.serviceStatus.Installed {
 			startup = "Not installed"
 		}
-		if !strings.Contains(m.serviceStatus, "UnitFileState=") && startup == "Disabled" {
+		if m.serviceStatus.unavailable {
 			startup = "Unavailable"
 		}
-		return hot.Render("Background service") + "\n\nDaemon          " + bright.Render(state) + "\nStart at login  " + startup + "\nScope           Current Linux user\n\n" + dim.Render("Stopping the service takes all links offline.\nExpiry clocks keep running. Detaching leaves the service alone."), "i Install|s Start/stop|a Toggle autostart|1 Shares|q Detach"
+		return hot.Render("Background service") + "\n\nDaemon          " + bright.Render(state) + "\nStart at login  " + startup + "\nScope           Current user\n\n" + dim.Render("Stopping the service takes all links offline.\nExpiry clocks keep running. Detaching leaves the service alone."), "i Install|s Start/stop|a Toggle autostart|1 Shares|q Detach"
 	case "transfers":
 		lines := []string{hot.Render("Transfers") + "   " + dim.Render("Sent bytes · recent 20 attempts")}
 		for _, t := range m.result.Transfers[min(m.scroll, len(m.result.Transfers)):] {
@@ -215,7 +213,14 @@ func (m *model) body(w, h int) (string, string) {
 		if w < 66 {
 			keys = "↑↓ Move|←→ Open|/ Filter|Space Mark|c Next"
 		}
-		lines := []string{title, cut(clean(m.dir), w)}
+		location := clean(m.dir)
+		if location == "" {
+			location = "Local drives · Enter to open"
+		}
+		if m.remote {
+			location = "SSH host · " + location
+		}
+		lines := []string{title, cut(location, w)}
 		if m.hasFilter() {
 			count := fmt.Sprintf("%d of %d", len(m.choices), len(m.dirEntries))
 			lines[0] = pair(title, dim.Render(count), w)
@@ -300,6 +305,9 @@ func (m *model) View() tea.View {
 	state := warn.Render("○ Daemon offline")
 	if m.online {
 		state = bright.Render("● Daemon running")
+	}
+	if m.remote {
+		state = hot.Render("SSH · ") + state
 	}
 	var tabs []string
 	for i, t := range []string{"shares", "transfers", "daemon"} {

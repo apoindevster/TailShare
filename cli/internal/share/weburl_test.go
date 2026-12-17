@@ -1,5 +1,3 @@
-//go:build linux
-
 package share
 
 import (
@@ -27,7 +25,7 @@ func TestWebURL(t *testing.T) {
 	assertURL(custom)
 	fi, err := os.Stat(p.webURLFile())
 	check(t, err)
-	if fi.Mode().Perm() != 0600 {
+	if !secureFile(p.webURLFile(), fi, 0077) {
 		t.Fatal("unsafe permissions")
 	}
 	for _, raw := range []string{
@@ -48,7 +46,7 @@ func TestWebURL(t *testing.T) {
 	check(t, p.ResetWebURL())
 	check(t, p.ResetWebURL())
 	assertURL(site)
-	check(t, os.Symlink("missing", p.webURLFile()))
+	configLink(t, p.webURLFile())
 	if _, err := p.WebURL(); err == nil {
 		t.Fatal("followed configuration symlink")
 	}

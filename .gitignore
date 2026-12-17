@@ -35,8 +35,10 @@ Thumbs.db
 *.log
 coverage/
 
-# Linux daemon development binaries and local test state
+# Native daemon development binaries and local test state
 cli/.build/
 cli/tailshare
+cli/tailshare.exe
+cli/**/*.test.exe
 cli/**/state.db
 cli/**/control.sock

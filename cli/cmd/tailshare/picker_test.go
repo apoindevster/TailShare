@@ -1,5 +1,3 @@
-//go:build linux
-
 package main
 
 import (
@@ -116,5 +114,25 @@ func TestPickerFilterResize(t *testing.T) {
 				t.Fatalf("filter overflow at width %d", width)
 			}
 		}
+	}
+}
+
+func TestPickerUnicodeAndRefresh(t *testing.T) {
+	m := newUI(share.Paths{})
+	m.screen = "pick"
+	m.dir = t.TempDir()
+	m.Update(directory{path: m.dir, files: []string{"Cafe\u0301.txt", "Tea.jpg"}})
+	typeQuery(m, "/CAFÉ")
+	if !slices.Equal(m.choices, []string{"Cafe\u0301.txt"}) {
+		t.Fatal("filter failed to match a decomposed name")
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m.key("space")
+	if !slices.Equal(m.selected, []string{filepath.Join(m.dir, "Cafe\u0301.txt")}) {
+		t.Fatal("changed the original filename")
+	}
+	m.Update(directory{path: m.dir, files: []string{"Other.txt", "Café.jpg"}})
+	if !slices.Equal(m.choices, []string{"Café.jpg"}) {
+		t.Fatal("stale names after a directory refresh")
 	}
 }
