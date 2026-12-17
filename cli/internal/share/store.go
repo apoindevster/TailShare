@@ -83,7 +83,7 @@ func openStore(paths Paths) (*store, error) {
 		}
 		key = make([]byte, 32)
 		rand.Read(key)
-		f, e := os.OpenFile(keyPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		f, e := createPrivateFile(keyPath)
 		if e != nil {
 			return nil, e
 		}
@@ -106,12 +106,26 @@ func openStore(paths Paths) (*store, error) {
 	if err != nil {
 		return nil, err
 	}
-	db, err := bolt.Open(dbPath, 0600, &bolt.Options{Timeout: time.Second})
+	db, err := bolt.Open(dbPath, 0600, &bolt.Options{Timeout: time.Second, OpenFile: openDatabaseFile})
 	if err != nil {
 		return nil, fmt.Errorf("cannot open local state (daemon already running?): %w", err)
 	}
 	return &store{db, seal}, nil
 }
+
+// bbolt normally opens state with O_RDWR|O_CREATE. Create new files with
+// the same protection as the master key, without changing existing ACLs.
+func openDatabaseFile(path string, flags int, mode os.FileMode) (*os.File, error) {
+	if flags == os.O_RDWR|os.O_CREATE {
+		f, err := createPrivateFile(path)
+		if !os.IsExist(err) {
+			return f, err
+		}
+		flags &^= os.O_CREATE
+	}
+	return os.OpenFile(path, flags, mode)
+}
+
 func (s *store) load() ([]record, error) {
 	var out []record
 	err := s.db.View(func(tx *bolt.Tx) error {

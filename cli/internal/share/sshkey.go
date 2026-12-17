@@ -20,7 +20,7 @@ func (p Paths) SSHHostKey() (ed25519.PrivateKey, error) {
 	if os.IsNotExist(err) {
 		seed := make([]byte, ed25519.SeedSize)
 		rand.Read(seed)
-		file, createErr := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		file, createErr := createPrivateFile(path)
 		if createErr != nil {
 			return nil, createErr
 		}

@@ -496,7 +496,11 @@ func TestSSHKeyPermissions(t *testing.T) {
 		t.Fatal("host key changed")
 	}
 	path := filepath.Join(p.Config, "admins.pub")
-	check(t, os.WriteFile(path, []byte("placeholder"), 0600))
+	list, err := createPrivateFile(path)
+	check(t, err)
+	_, err = list.WriteString("placeholder")
+	check(t, list.Close())
+	check(t, err)
 	if b, err := ReadSSHKeys(path); err != nil || string(b) != "placeholder" {
 		t.Fatal("cannot read key list", err)
 	}

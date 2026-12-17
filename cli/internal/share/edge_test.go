@@ -354,3 +354,42 @@ func TestTruncateDuringTransfer(t *testing.T) {
 		t.Fatal("truncated file incorrectly recorded")
 	}
 }
+
+func TestPrivateFileCreation(t *testing.T) {
+	dir := filepath.Join(testDir(t), "config")
+	check(t, privateDir(dir))
+	path := filepath.Join(dir, "test.key")
+	f, err := createPrivateFile(path)
+	check(t, err)
+	_, err = f.WriteString("original")
+	check(t, f.Close())
+	check(t, err)
+	fi, err := os.Lstat(path)
+	check(t, err)
+	if !secureFile(path, fi, 0077) {
+		t.Fatal("new file has unsafe permissions")
+	}
+	if other, err := createPrivateFile(path); !os.IsExist(err) {
+		if other != nil {
+			other.Close()
+		}
+		t.Fatal("expected exclusive creation", err)
+	}
+	data, err := os.ReadFile(path)
+	check(t, err)
+	if string(data) != "original" {
+		t.Fatal("second creation modified existing data")
+	}
+	makePublic(t, path)
+	if other, err := createPrivateFile(path); !os.IsExist(err) {
+		if other != nil {
+			other.Close()
+		}
+		t.Fatal("unexpected result for existing insecure file", err)
+	}
+	fi, err = os.Lstat(path)
+	check(t, err)
+	if secureFile(path, fi, 0077) {
+		t.Fatal("existing insecure file was silently repaired")
+	}
+}

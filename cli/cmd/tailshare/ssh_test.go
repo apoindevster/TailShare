@@ -31,7 +31,12 @@ func testSigner(t *testing.T) gossh.Signer {
 	return signer
 }
 func sshPaths(t *testing.T) share.Paths {
-	root := t.TempDir()
+	// Windows runners can put an 8.3 alias in TEMP. Keep the production
+	// rejection of short-name aliases and use the real test directory.
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	return share.Paths{Config: filepath.Join(root, "cfg"), State: filepath.Join(root, "state"), Runtime: filepath.Join(root, "run")}
 }
 func TestSSHConfig(t *testing.T) {

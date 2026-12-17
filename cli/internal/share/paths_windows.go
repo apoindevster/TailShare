@@ -58,6 +58,37 @@ func privateDir(dir string) error {
 	return nil
 }
 
+// An elevated process may default to the Administrators group as owner.
+// Set the account and protected DACL atomically, before writing any secrets.
+func createPrivateFile(path string) (*os.File, error) {
+	sid, err := userSID()
+	if err != nil {
+		return nil, err
+	}
+	sd, err := windows.SecurityDescriptorFromString("O:" + sid.String() + "D:P(A;;FA;;;" + sid.String() + ")")
+	if err != nil {
+		return nil, err
+	}
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	attr := windows.SecurityAttributes{SecurityDescriptor: sd}
+	attr.Length = uint32(unsafe.Sizeof(attr))
+	h, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, &attr, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "create", Path: path, Err: err}
+	}
+	f := os.NewFile(uintptr(h), path)
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || !secureFile(path, fi, 0077) {
+		f.Close()
+		return nil, errors.New("cannot create a private, user-owned TailShare file")
+	}
+	return f, nil
+}
+
 // Reject permissive existing state instead of silently changing its ACL.
 func secureFile(path string, fi os.FileInfo, _ os.FileMode) bool {
 	return controlledACL(path, fi, false)

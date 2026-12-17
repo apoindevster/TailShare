@@ -82,7 +82,7 @@ func (p Paths) SaveWebURL(raw string) (string, error) {
 	if err := privateDir(p.Config); err != nil {
 		return "", err
 	}
-	f, err := os.CreateTemp(p.Config, ".web-url-*")
+	f, err := createPrivateFile(filepath.Join(p.Config, ".web-url-"+random(16)))
 	if err != nil {
 		return "", err
 	}

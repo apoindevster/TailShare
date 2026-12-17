@@ -29,6 +29,10 @@ func secureFile(_ string, fi os.FileInfo, mask os.FileMode) bool {
 	stat := fi.Sys().(*syscall.Stat_t)
 	return stat.Nlink == 1 && fi.Mode().Perm()&mask == 0 && stat.Uid == uint32(os.Geteuid())
 }
+func createPrivateFile(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+}
+
 func openConfig(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 }
