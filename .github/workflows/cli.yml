@@ -12,7 +12,8 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Superseded branch checks must not hold up fixes behind a queued runner.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   test-and-package:
@@ -79,7 +80,7 @@ jobs:
         include:
           - { os: ubuntu-24.04-arm, browser: false }
           - { os: macos-15-intel, browser: false }
-          - { os: macos-15, browser: true }
+          - { os: macos-26, browser: true }
           - { os: windows-2025, browser: true }
           - { os: windows-11-arm, browser: false }
     runs-on: ${{ matrix.os }}
