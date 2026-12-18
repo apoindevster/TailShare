@@ -1,5 +1,17 @@
 # Verification record
 
+## Dependency maintenance checks (2026-12-17)
+
+The follow-up update moved TypeScript to 7.1.2, csstype to 3.2.4 and tinyexec to 1.5.1. Both Go modules now use CBOR v2.10.0, BART v0.29.1 and compress v1.20.5. The native CLI also uses terminfo v1.2.1. Node, Go and Tailcat stayed on the versions in the earlier refresh below.
+
+- The Linux race tests passed for both modules. A separate race-instrumented run included the native sender and production browser over private DERP. All six native targets passed vet and test compilation. Native macOS and Windows execution still requires CI.
+- All 34 applicable public-relay checks passed across the five Playwright profiles using synthetic data and the pinned Tailcat CLI. These covered browser sharing, `tailcat serve`, `tailcat recv`, cancellation, revocation, live expiry changes and resumption.
+- All five profiles passed the three-direction transfer benchmark and the local throughput control. The emulated Pixel 7 also passed the public-relay checks for repeated downloads, ZIPs, two concurrent recipients and a sustained 16 MiB download.
+- On private loopback, the emulated Android receiver finished a 1,000,000,000-byte transfer after a 30-second outage at 80%. The sender verified the saved prefix and resumed at byte 804,257,792. Independent SHA-256 readback matched every block. Separate fixtures passed for a healthy stream, sender interruption, two silent stalls and a slow link.
+- `npm audit signatures` verified registry signatures for all 55 installed packages and attestations for 30. The npm audit, Go source and binary scans, WASM module scan and secret scans passed. The retracted lz4 version in the Go module graph was absent from all eight inventories.
+
+Run [the maintenance checks](DEPENDENCIES.md) separately from the optional relay measurements. Concurrent Vite previews can conflict, and concurrent transfers can distort the performance comparison.
+
 ## Dependency refresh (2026-12-17)
 
 Local checks used Node.js 26.15.1, npm 11.21.3, Go 1.27.5 and Tailcat v0.8.0. The development server initialized the WASM engine in Chromium. A clean npm install, type check, 184 unit tests, the production build and bundle verification passed. The default Playwright run passed 61 tests across five profiles and skipped 59 conditional cases. Public relay tests were left off.

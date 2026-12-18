@@ -188,6 +188,8 @@ An optional repeatable benchmark uses only synthetic files: a 4 MiB file and six
 
 ## Tests
 
+For routine maintenance, start with `make deps-check`. Use `make propose` to test specific updates in isolation and `make release` to verify and package the native sender and static website locally. See the [dependency and release guide](DEPENDENCIES.md) for setup, security checks, performance baselines and SBOMs.
+
 ```sh
 npm test                    # local security/protocol/ZIP tests; no relay access
 npm run test:go              # native SSH/SFTP adapter and safety tests; loopback only
@@ -208,7 +210,7 @@ Use the project’s Go toolchain for both the scanner and the packages it loads.
 export PATH="$(cd transport && go env GOROOT)/bin:$PATH"
 go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
 (cd cli && govulncheck ./...)
-(cd transport && GOOS=js GOARCH=wasm govulncheck -tags="$(cat build-tags.txt),ts_omit_exec,ts_omit_ssh,ts_omit_sftp" ./...)
+(cd transport && GOOS=js GOARCH=wasm govulncheck -tags="$(cat build-tags.txt)" ./...)
 ```
 
 ## Architecture

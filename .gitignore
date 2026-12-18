@@ -42,3 +42,6 @@ cli/tailshare.exe
 cli/**/*.test.exe
 cli/**/state.db
 cli/**/control.sock
+
+# Local maintenance tools, reports, proposals and release staging
+/.maintenance/

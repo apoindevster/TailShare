@@ -15,10 +15,10 @@ for os in linux darwin windows; do
     binary=tailshare
     if [[ "$os" == windows ]]; then binary=tailshare.exe; fi
     mkdir -p "$tmp/$name"
-    go build -trimpath -buildvcs=false -ldflags="-s -w" -o ".build/$name${binary#tailshare}" ./cmd/tailshare
+    go build -mod=readonly -trimpath -buildvcs=false -ldflags="-s -w" -o ".build/$name${binary#tailshare}" ./cmd/tailshare
     cp ".build/$name${binary#tailshare}" "$tmp/$name/$binary"
     cp README.md "$tmp/$name/"
-    go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}@{{.Version}}{{"\t"}}{{.Dir}}{{end}}{{end}}' ./cmd/tailshare | LC_ALL=C sort -u > "$tmp/modules"
+    go list -mod=readonly -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}@{{.Version}}{{"\t"}}{{.Dir}}{{end}}{{end}}' ./cmd/tailshare | LC_ALL=C sort -u > "$tmp/modules"
     {
       printf 'Go runtime\n\n'
       cat "$(go env GOROOT)/LICENSE"
